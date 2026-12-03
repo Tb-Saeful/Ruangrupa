@@ -105,12 +105,12 @@ export default function CrmEarlyWarningModule({
     [empEws.company12MonthTrend]
   );
 
-  const employeeStatusBadge = (status: EmployeeEwsStatus) => {
+  const employeeStatusBadge = (status: EmployeeEwsStatus, customLabel?: string) => {
     if (status === 'Achieved') {
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-emerald-600/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 text-[10px] font-extrabold whitespace-nowrap">
           <CheckCircle2 className="w-3 h-3" />
-          Achieved (Hijau)
+          {customLabel || 'Target Tercapai'}
         </span>
       );
     }
@@ -118,14 +118,14 @@ export default function CrmEarlyWarningModule({
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-600/35 bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[10px] font-extrabold whitespace-nowrap">
           <AlertTriangle className="w-3 h-3" />
-          Warning (Kuning)
+          {customLabel || 'Warning (Kuning)'}
         </span>
       );
     }
     return (
       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-red-600/35 bg-red-500/15 text-red-700 dark:text-red-400 text-[10px] font-extrabold whitespace-nowrap">
         <ShieldAlert className="w-3 h-3" />
-        Critical (Merah)
+        {customLabel || 'Perlu Perhatian'}
       </span>
     );
   };
@@ -321,7 +321,7 @@ export default function CrmEarlyWarningModule({
                     Kembali ke Ringkasan Karyawan
                   </button>
                   <div className="flex flex-wrap items-center gap-2">
-                    {employeeStatusBadge(selectedEmployee.ewsStatus)}
+                    {employeeStatusBadge(selectedEmployee.ewsStatus, selectedEmployee.statusLabel)}
                     {trendBadge(selectedEmployee.trendDirection)}
                   </div>
                 </div>
@@ -336,15 +336,31 @@ export default function CrmEarlyWarningModule({
                     <p className={`text-xs ${t.textSec}`}>
                       {selectedEmployee.position} · {selectedEmployee.department}
                     </p>
+                    {selectedEmployee.statusReason && (
+                      <p className={`text-[11px] mt-1 font-medium ${t.text}`}>
+                        {selectedEmployee.statusReason}
+                      </p>
+                    )}
                   </div>
                   <div className="text-right">
-                    <p className={`text-[10.5px] ${t.textSec}`}>Bulan Evaluasi: {empEws.currentMonthLabel}</p>
+                    <p className={`text-[10.5px] ${t.textSec}`}>
+                      Bulan Evaluasi: {empEws.currentMonthLabel}
+                      {empEws.daysElapsed && empEws.daysInMonth
+                        ? ` (Hari ke-${empEws.daysElapsed}/${empEws.daysInMonth})`
+                        : ''}
+                    </p>
                     <p className="text-lg font-extrabold font-mono tabular-nums">
                       {formatIdr(selectedEmployee.actualRevenueIdr)}
                     </p>
                     <p className={`text-[11px] font-mono tabular-nums ${t.primary}`}>
-                      {selectedEmployee.achievementPct.toFixed(1)}% dari Target {formatIdr(selectedEmployee.targetRevenueIdr)}
+                      {selectedEmployee.achievementPct.toFixed(1)}% dari Target Penuh {formatIdr(selectedEmployee.targetRevenueIdr)}
                     </p>
+                    {selectedEmployee.proRatedTargetIdr !== undefined && (
+                      <p className={`text-[10.5px] font-mono tabular-nums ${t.textSec}`}>
+                        Target progres berjalan: {formatIdr(selectedEmployee.proRatedTargetIdr)} (
+                        {(selectedEmployee.proRatedAchievementPct ?? 0).toFixed(1)}%)
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -399,7 +415,7 @@ export default function CrmEarlyWarningModule({
                     {formatIdr(selectedEmployee.momDiffIdr)} /{' '}
                     {selectedEmployee.momChangePct !== null
                       ? `${selectedEmployee.momChangePct > 0 ? '+' : ''}${selectedEmployee.momChangePct.toFixed(1)}%`
-                      : '0%'}
+                      : 'Data pembanding belum tersedia'}
                     )
                   </span>
                 </div>
@@ -543,40 +559,44 @@ export default function CrmEarlyWarningModule({
               <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
                 <GlinCard variant="matte" t={t} className="p-3.5">
                   <p className="text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-400">
-                    Mencapai Target (Hijau)
+                    Target Tercapai / Sesuai Laju
                   </p>
                   <p className="text-lg font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
                     {empEws.achievedCount} Karyawan
                   </p>
-                  <p className={`text-[10px] mt-0.5 ${t.textSec}`}>≥ 100% ({formatIdr(empEws.targetPerEmployeeIdr)})</p>
+                  <p className={`text-[10px] mt-0.5 ${t.textSec}`}>
+                    ≥ 100% target progres / penuh
+                  </p>
                 </GlinCard>
 
                 <GlinCard variant="matte" t={t} className="p-3.5">
-                  <p className={`text-[10.5px] font-semibold ${t.textSec}`}>Belum Mencapai Target</p>
+                  <p className={`text-[10.5px] font-semibold ${t.textSec}`}>Belum Capai Target Penuh</p>
                   <p className="text-lg font-extrabold font-mono tabular-nums mt-1">
                     {empEws.belowTargetCount} Karyawan
                   </p>
-                  <p className={`text-[10px] mt-0.5 ${t.textSec}`}>Dari {empEws.totalEmployees} staf aktif</p>
+                  <p className={`text-[10px] mt-0.5 ${t.textSec}`}>
+                    Dari {empEws.totalEmployees} staf aktif
+                  </p>
                 </GlinCard>
 
                 <GlinCard variant="matte" t={t} className="p-3.5">
                   <p className="text-[10.5px] font-semibold text-amber-800 dark:text-amber-300">
-                    Status Warning (Kuning)
+                    Sedang Berjalan (Warning)
                   </p>
                   <p className="text-lg font-extrabold font-mono tabular-nums text-amber-800 dark:text-amber-300 mt-1">
                     {empEws.warningCount} Karyawan
                   </p>
-                  <p className={`text-[10px] mt-0.5 ${t.textSec}`}>Pencapaian 75%–99%</p>
+                  <p className={`text-[10px] mt-0.5 ${t.textSec}`}>75%–99% progres tanggal</p>
                 </GlinCard>
 
                 <GlinCard variant="matte" t={t} className="p-3.5">
                   <p className="text-[10.5px] font-semibold text-red-700 dark:text-red-400">
-                    Status Critical (Merah)
+                    Perlu Perhatian (Critical)
                   </p>
                   <p className="text-lg font-extrabold font-mono tabular-nums text-red-700 dark:text-red-400 mt-1">
                     {empEws.criticalCount} Karyawan
                   </p>
-                  <p className={`text-[10px] mt-0.5 ${t.textSec}`}>Pencapaian &lt; 75%</p>
+                  <p className={`text-[10px] mt-0.5 ${t.textSec}`}>Tertinggal &lt; 75% progres</p>
                 </GlinCard>
 
                 <GlinCard variant="matte" t={t} className="p-3.5 col-span-2 lg:col-span-1">
@@ -584,7 +604,12 @@ export default function CrmEarlyWarningModule({
                   <p className={`text-base font-extrabold font-mono tabular-nums mt-1 ${t.primary}`}>
                     {formatIdr(empEws.avgEmployeeRevenueIdr)}
                   </p>
-                  <p className={`text-[10px] mt-0.5 ${t.textSec}`}>Bulan {empEws.currentMonthLabel}</p>
+                  <p className={`text-[10px] mt-0.5 ${t.textSec}`}>
+                    {empEws.currentMonthLabel}
+                    {empEws.daysElapsed && empEws.daysInMonth
+                      ? ` · Hari ke-${empEws.daysElapsed}/${empEws.daysInMonth}`
+                      : ''}
+                  </p>
                 </GlinCard>
               </div>
 
@@ -688,9 +713,9 @@ export default function CrmEarlyWarningModule({
                       className={`px-2.5 py-1.5 rounded-xl border ${t.border} ${t.inputBg} text-xs`}
                     >
                       <option value="ALL">Semua Status</option>
-                      <option value="Critical">Critical (&lt;75%)</option>
-                      <option value="Warning">Warning (75–99%)</option>
-                      <option value="Achieved">Achieved (≥100%)</option>
+                      <option value="Critical">Perlu Perhatian (&lt;75% progres)</option>
+                      <option value="Warning">Sedang Berjalan (75–99% progres)</option>
+                      <option value="Achieved">Target Tercapai / Sesuai Laju</option>
                     </select>
                   </div>
                 </div>
@@ -726,7 +751,12 @@ export default function CrmEarlyWarningModule({
                             </span>
                           </td>
                           <td className="py-2.5 px-2 text-right font-mono tabular-nums">
-                            {formatIdr(emp.targetRevenueIdr)}
+                            <span>{formatIdr(emp.targetRevenueIdr)}</span>
+                            {emp.proRatedTargetIdr !== undefined && (
+                              <span className={`block text-[10px] ${t.textSec}`}>
+                                Progres: {formatIdr(emp.proRatedTargetIdr)}
+                              </span>
+                            )}
                           </td>
                           <td className="py-2.5 px-2 text-right font-mono tabular-nums font-bold">
                             {formatIdr(emp.actualRevenueIdr)}
@@ -746,7 +776,9 @@ export default function CrmEarlyWarningModule({
                               />
                             </div>
                           </td>
-                          <td className="py-2.5 px-2">{employeeStatusBadge(emp.ewsStatus)}</td>
+                          <td className="py-2.5 px-2">
+                            {employeeStatusBadge(emp.ewsStatus, emp.statusLabel)}
+                          </td>
                           <td
                             className={`py-2.5 px-2 text-right font-mono tabular-nums ${
                               emp.momDiffIdr > 0
@@ -761,7 +793,7 @@ export default function CrmEarlyWarningModule({
                             <span className="block text-[10px]">
                               {emp.momChangePct !== null
                                 ? `${emp.momChangePct > 0 ? '+' : ''}${emp.momChangePct.toFixed(1)}%`
-                                : '0%'}
+                                : 'Belum ada pembanding'}
                             </span>
                           </td>
                           <td className="py-2.5 px-2 text-right font-mono tabular-nums">

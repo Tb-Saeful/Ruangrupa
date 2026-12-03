@@ -2,10 +2,15 @@ import {
   B2bCompany,
   B2bCompanyOrder,
   CUSTOMER_SOURCES,
+  CoPurchaseBundleRow,
   CompanyEwsMonitoringSummary,
   CustomerComplaintRecord,
+  CustomerRfmPredictionRow,
   CustomerSource,
   CustomerSurveyRecord,
+  DataQualityAuditResult,
+  DataQualityCheckSummary,
+  DataQualityFlaggedRecord,
   EMPLOYEE_MONTHLY_REVENUE_TARGET_IDR,
   EarlyWarningCaseRecord,
   EarlyWarningHandlingStatus,
@@ -15,11 +20,18 @@ import {
   EmployeeEwsReport,
   EmployeeEwsStatus,
   EmployeeEwsTrend,
+  EmployeeKpiPeriodKey,
   EmployeeMonthlyRevenuePoint,
+  EmployeePerformanceStatusLabel,
+  EmployeeSalesKpiRow,
+  EmployeeSalesKpiSummary,
   JAKARTA_AREAS,
   LoyaltyConfig,
   LoyaltyTier,
   MagnumCrmDatabase,
+  ProductDemandForecastRow,
+  RegisteredUser,
+  RetailIntelligenceSuite,
   isJakartaCity,
   normalizeB2bProspectStatus,
   normalizeJakartaCity,
@@ -1464,22 +1476,183 @@ export function computeFullCrmKpiSuite(
 }
 
 // =============================================================================
-// EMPLOYEE MONTHLY REVENUE EARLY WARNING SYSTEM (12-MONTH ANALYSIS & DECLINE)
+// EMPLOYEE SALES KPI, PRO-RATED PACE, RANKING, AUDIT & RETAIL INTELLIGENCE
 // =============================================================================
 
 const MONTH_SHORT_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
 
-function getJakartaMonthParts(ms: number): { year: number; month: number; monthKey: string; label: string } {
+function getJakartaDateParts(ms: number): {
+  year: number;
+  month: number;
+  day: number;
+  daysInMonth: number;
+  monthKey: string;
+  label: string;
+} {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Jakarta',
     year: 'numeric',
     month: '2-digit',
+    day: '2-digit',
   }).formatToParts(new Date(ms));
   const y = Number(parts.find((p) => p.type === 'year')?.value || new Date(ms).getFullYear());
   const m = Number(parts.find((p) => p.type === 'month')?.value || new Date(ms).getMonth() + 1);
+  const d = Number(parts.find((p) => p.type === 'day')?.value || new Date(ms).getDate());
+  const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
   const monthKey = `${y}-${String(m).padStart(2, '0')}`;
   const label = `${MONTH_SHORT_ID[Math.max(0, Math.min(11, m - 1))]} ${String(y).slice(-2)}`;
-  return { year: y, month: m, monthKey, label };
+  return { year: y, month: m, day: Math.min(daysInMonth, Math.max(1, d)), daysInMonth, monthKey, label };
+}
+
+function buildMonthKey(year: number, month: number): { monthKey: string; label: string; year: number; month: number } {
+  let y = year;
+  let m = month;
+  while (m <= 0) {
+    m += 12;
+    y -= 1;
+  }
+  while (m > 12) {
+    m -= 12;
+    y += 1;
+  }
+  return {
+    year: y,
+    month: m,
+    monthKey: `${y}-${String(m).padStart(2, '0')}`,
+    label: `${MONTH_SHORT_ID[m - 1]} ${String(y).slice(-2)}`,
+  };
+}
+
+function calcSafePctChange(curr: number, prev: number): number | null {
+  if (!Number.isFinite(prev) || prev <= 0) return null;
+  return Math.round(((curr - prev) / prev) * 1000) / 10;
+}
+
+export function resolveEmployeeMonthlyRevenueTarget(
+  db: MagnumCrmDatabase,
+  user?: Pick<RegisteredUser, 'monthlyRevenueTargetIdr'>
+): { targetIdr: number; sourceNote: string } {
+  const userTarget = Number(user?.monthlyRevenueTargetIdr);
+  if (Number.isFinite(userTarget) && userTarget > 0) {
+    return { targetIdr: Math.round(userTarget), sourceNote: 'Target khusus akun karyawan di database' };
+  }
+  const settingsTarget = Number(db.settings?.employeeMonthlyRevenueTargetIdr);
+  if (Number.isFinite(settingsTarget) && settingsTarget > 0) {
+    return { targetIdr: Math.round(settingsTarget), sourceNote: 'Pengaturan target perusahaan di database' };
+  }
+  return {
+    targetIdr: EMPLOYEE_MONTHLY_REVENUE_TARGET_IDR,
+    sourceNote: 'Ketentuan aktif perusahaan (Rp30.000.000/bulan)',
+  };
+}
+
+interface CleanSalesTransaction {
+  source: 'B2B' | 'Toko';
+  orderNumber: string;
+  companyId: number | null;
+  entityName: string;
+  productId: number | null;
+  productName: string;
+  qty: number;
+  grossIdr: number;
+  netIdr: number;
+  orderMs: number;
+  monthKey: string;
+  dateLabel: string;
+  ownerIdentifier: string | null;
+}
+
+function extractCleanSalesTransactions(
+  db: MagnumCrmDatabase,
+  nowMs: number = Date.now()
+): {
+  transactions: CleanSalesTransaction[];
+  rawRecordsCount: number;
+  excludedCount: number;
+} {
+  const staffUsers = (db.users || []).filter((u) => u.role === 'staff');
+  const staffByLower = new Map(staffUsers.map((u) => [u.identifier.toLowerCase(), u.identifier]));
+  const seenKeys = new Set<string>();
+  const transactions: CleanSalesTransaction[] = [];
+  let rawRecordsCount = 0;
+  let excludedCount = 0;
+
+  for (const comp of db.b2bCompanies || []) {
+    if (comp.isArchived || !comp.isCustomer) continue;
+    for (const ord of comp.orders || []) {
+      rawRecordsCount += 1;
+      const dedupeKey = `B2B:${ord.orderNumber || `${comp.id}-${ord.id}`}`;
+      if (!isCompletedPaidOrder(ord) || seenKeys.has(dedupeKey)) {
+        excludedCount += 1;
+        continue;
+      }
+      const netIdr = Math.round(Number(ord.netAmountIdr) || 0);
+      if (netIdr <= 0 || (Number(ord.qty) || 0) <= 0) {
+        excludedCount += 1;
+        continue;
+      }
+      seenKeys.add(dedupeKey);
+      const oMs = parseCrmDateMs(ord.orderDate || ord.createdAt, ord.orderDateMs, nowMs);
+      const { monthKey } = getJakartaDateParts(oMs);
+
+      const creatorLower = (ord.createdBy || '').trim().toLowerCase();
+      const assignedLower = (comp.assignedStaff || '').trim().toLowerCase();
+      const ownerIdentifier =
+        staffByLower.get(creatorLower) || staffByLower.get(assignedLower) || null;
+
+      transactions.push({
+        source: 'B2B',
+        orderNumber: ord.orderNumber || `B2B-${comp.id}-${ord.id}`,
+        companyId: comp.id,
+        entityName: comp.ptName,
+        productId: ord.productId ?? null,
+        productName: ord.productName,
+        qty: Math.max(1, Math.round(Number(ord.qty) || 1)),
+        grossIdr: Math.max(netIdr, Math.round(Number(ord.grossAmountIdr) || netIdr)),
+        netIdr,
+        orderMs: oMs,
+        monthKey,
+        dateLabel: ord.orderDate || ord.createdAt,
+        ownerIdentifier,
+      });
+    }
+  }
+
+  for (const sOrd of db.orders || []) {
+    rawRecordsCount += 1;
+    const dedupeKey = `STORE:${sOrd.orderNumber}`;
+    if (!isCompletedPaidOrder(sOrd) || seenKeys.has(dedupeKey)) {
+      excludedCount += 1;
+      continue;
+    }
+    const itemsNet = Math.max(0, Math.round(Number(sOrd.totalAmount) || 0) - Math.max(0, Number(sOrd.shippingFee) || 0));
+    if (itemsNet <= 0) {
+      excludedCount += 1;
+      continue;
+    }
+    seenKeys.add(dedupeKey);
+    const oMs = parseCrmDateMs(sOrd.createdAt, sOrd.createdAtMs, nowMs);
+    const { monthKey } = getJakartaDateParts(oMs);
+    const totalQty = (sOrd.items || []).reduce((s, it) => s + Math.max(1, Number(it.qty) || 1), 0) || 1;
+
+    transactions.push({
+      source: 'Toko',
+      orderNumber: sOrd.orderNumber,
+      companyId: null,
+      entityName: sOrd.customerName,
+      productId: sOrd.items?.[0]?.productId ?? null,
+      productName: sOrd.items?.map((i) => i.name).join(', ') || 'Pesanan Toko',
+      qty: totalQty,
+      grossIdr: Math.round(Number(sOrd.subtotalAmount) || itemsNet),
+      netIdr: itemsNet,
+      orderMs: oMs,
+      monthKey,
+      dateLabel: sOrd.createdAt,
+      ownerIdentifier: null,
+    });
+  }
+
+  return { transactions, rawRecordsCount, excludedCount };
 }
 
 function resolveEmployeeStatus(achievementPct: number): EmployeeEwsStatus {
@@ -1488,118 +1661,512 @@ function resolveEmployeeStatus(achievementPct: number): EmployeeEwsStatus {
   return 'Critical';
 }
 
-export function evaluateEmployeeRevenueWarnings(
-  db: MagnumCrmDatabase,
-  nowMs: number = Date.now()
-): CompanyEwsMonitoringSummary {
-  const target = EMPLOYEE_MONTHLY_REVENUE_TARGET_IDR;
-  const currentRef = getJakartaMonthParts(nowMs);
+function resolveProRatedPerformanceStatus(params: {
+  isOngoingMonth: boolean;
+  actualIdr: number;
+  fullTargetIdr: number;
+  proRatedTargetIdr: number;
+  daysElapsed: number;
+  daysInMonth: number;
+  periodLabel: string;
+}): {
+  statusLabel: EmployeePerformanceStatusLabel;
+  ewsStatus: EmployeeEwsStatus;
+  reason: string;
+} {
+  const { isOngoingMonth, actualIdr, fullTargetIdr, proRatedTargetIdr, daysElapsed, daysInMonth, periodLabel } = params;
+  const fullPct = fullTargetIdr > 0 ? (actualIdr / fullTargetIdr) * 100 : 0;
 
-  // Build chronological 12-month buckets ending on currentRef month
-  const buckets: Array<{ monthKey: string; label: string }> = [];
-  for (let offset = 11; offset >= 0; offset--) {
-    let m = currentRef.month - offset;
-    let y = currentRef.year;
-    while (m <= 0) {
-      m += 12;
-      y -= 1;
+  if (!isOngoingMonth) {
+    if (fullPct >= 100) {
+      return {
+        statusLabel: 'Target Tercapai',
+        ewsStatus: 'Achieved',
+        reason: `Penjualan ${periodLabel} mencapai ${fullPct.toFixed(1)}% dari target ${formatIdr(fullTargetIdr)}.`,
+      };
     }
-    const monthKey = `${y}-${String(m).padStart(2, '0')}`;
-    const label = `${MONTH_SHORT_ID[m - 1]} ${String(y).slice(-2)}`;
-    buckets.push({ monthKey, label });
+    if (fullPct >= 75) {
+      return {
+        statusLabel: 'Sedang Berjalan',
+        ewsStatus: 'Warning',
+        reason: `Realisasi ${fullPct.toFixed(1)}% (${formatIdr(actualIdr)}), mendekati target ${formatIdr(fullTargetIdr)}.`,
+      };
+    }
+    return {
+      statusLabel: 'Perlu Perhatian',
+      ewsStatus: 'Critical',
+      reason: `Realisasi ${fullPct.toFixed(1)}% (${formatIdr(actualIdr)}), di bawah 75% target ${formatIdr(fullTargetIdr)}.`,
+    };
   }
-  const bucketIndexByKey = new Map(buckets.map((b, i) => [b.monthKey, i]));
+
+  if (actualIdr >= fullTargetIdr) {
+    return {
+      statusLabel: 'Target Tercapai',
+      ewsStatus: 'Achieved',
+      reason: `Target penuh bulan ini (${formatIdr(fullTargetIdr)}) sudah tercapai (${fullPct.toFixed(1)}%).`,
+    };
+  }
+
+  const pacePct = proRatedTargetIdr > 0 ? (actualIdr / proRatedTargetIdr) * 100 : 100;
+  if (pacePct >= 100) {
+    return {
+      statusLabel: 'Sedang Berjalan',
+      ewsStatus: 'Achieved',
+      reason: `Sesuai laju hari ke-${daysElapsed}/${daysInMonth}: ${formatIdr(actualIdr)} melampaui target progres ${formatIdr(proRatedTargetIdr)}.`,
+    };
+  }
+  if (pacePct >= 75) {
+    return {
+      statusLabel: 'Sedang Berjalan',
+      ewsStatus: 'Warning',
+      reason: `Masih sesuai laju hari ke-${daysElapsed}/${daysInMonth} (${pacePct.toFixed(0)}% dari ekspektasi progres ${formatIdr(proRatedTargetIdr)}).`,
+    };
+  }
+
+  return {
+    statusLabel: 'Perlu Perhatian',
+    ewsStatus: 'Critical',
+    reason: `Laju hari ke-${daysElapsed}/${daysInMonth}: realisasi ${formatIdr(actualIdr)} tertinggal dari target progres ${formatIdr(proRatedTargetIdr)} (bulan belum berakhir).`,
+  };
+}
+
+/**
+ * Evaluasi Lengkap Kinerja & Peringkat Karyawan (Single Source of Truth)
+ * - Perbandingan adil terhadap progres tanggal berjalan (pro-rated pace)
+ * - MoM, 3 Bulan (Total 3 Bln / Total Target 3 Bln), YTD, YoY jujur
+ * - Deteksi penurunan berulang (3 bulan vs 3 bulan sebelumnya)
+ */
+export function computeEmployeeSalesKpiSummary(
+  db: MagnumCrmDatabase,
+  periodKey: EmployeeKpiPeriodKey = 'current_month',
+  nowMs: number = Date.now()
+): EmployeeSalesKpiSummary {
+  const ref = getJakartaDateParts(nowMs);
+  const { targetIdr: defaultTargetIdr, sourceNote: defaultTargetNote } =
+    resolveEmployeeMonthlyRevenueTarget(db);
+
+  // Build 24 months ending on ref.month (index 23 = current month, 11 = same month last year)
+  const months24 = Array.from({ length: 24 }, (_, idx) => {
+    const offset = 23 - idx;
+    return buildMonthKey(ref.year, ref.month - offset);
+  });
+  const monthIdx24 = new Map(months24.map((m, i) => [m.monthKey, i]));
 
   const staffUsers = (db.users || []).filter((u) => u.role === 'staff');
-  const staffKeySet = new Set(staffUsers.map((u) => u.identifier.toLowerCase()));
-  const staffIdentifierByLower = new Map(
-    staffUsers.map((u) => [u.identifier.toLowerCase(), u.identifier])
-  );
-
-  // Per-employee monthly aggregators strictly from actual stored paid transactions
-  const revByStaffMonth = new Map<string, number[]>();
-  const ordersByStaffMonth = new Map<string, number[]>();
-  const companyRevByMonth = new Array<number>(12).fill(0);
-  const companyOrdersByMonth = new Array<number>(12).fill(0);
+  const rev24ByStaff = new Map<string, number[]>();
+  const ord24ByStaff = new Map<string, number[]>();
+  const companyRev24 = new Array<number>(24).fill(0);
+  const companyOrd24 = new Array<number>(24).fill(0);
 
   for (const u of staffUsers) {
-    revByStaffMonth.set(u.identifier, new Array<number>(12).fill(0));
-    ordersByStaffMonth.set(u.identifier, new Array<number>(12).fill(0));
+    rev24ByStaff.set(u.identifier, new Array<number>(24).fill(0));
+    ord24ByStaff.set(u.identifier, new Array<number>(24).fill(0));
   }
 
-  const seenOrders = new Set<string>();
-  for (const comp of db.b2bCompanies || []) {
-    if (comp.isArchived || !comp.isCustomer) continue;
-    for (const ord of comp.orders || []) {
-      if (!isCompletedPaidOrder(ord)) continue;
-      const dedupeKey = `${comp.id}:${ord.orderNumber || ord.id}`;
-      if (seenOrders.has(dedupeKey)) continue;
-      seenOrders.add(dedupeKey);
+  const { transactions } = extractCleanSalesTransactions(db, nowMs);
+  for (const tx of transactions) {
+    const idx = monthIdx24.get(tx.monthKey);
+    if (idx === undefined) continue;
+    companyRev24[idx] += tx.netIdr;
+    companyOrd24[idx] += 1;
 
-      const oMs = parseCrmDateMs(ord.orderDate || ord.createdAt, ord.orderDateMs, nowMs);
-      const { monthKey } = getJakartaMonthParts(oMs);
-      const bIdx = bucketIndexByKey.get(monthKey);
-      if (bIdx === undefined) continue;
-
-      const net = Math.max(0, Number(ord.netAmountIdr) || 0);
-      companyRevByMonth[bIdx] += net;
-      companyOrdersByMonth[bIdx] += 1;
-
-      const creatorLower = (ord.createdBy || '').trim().toLowerCase();
-      const assignedLower = (comp.assignedStaff || '').trim().toLowerCase();
-      const ownerIdentifier = staffKeySet.has(creatorLower)
-        ? staffIdentifierByLower.get(creatorLower)
-        : staffKeySet.has(assignedLower)
-        ? staffIdentifierByLower.get(assignedLower)
-        : undefined;
-
-      if (ownerIdentifier) {
-        const revArr = revByStaffMonth.get(ownerIdentifier);
-        const ordArr = ordersByStaffMonth.get(ownerIdentifier);
-        if (revArr && ordArr) {
-          revArr[bIdx] += net;
-          ordArr[bIdx] += 1;
-        }
+    if (tx.ownerIdentifier) {
+      const rArr = rev24ByStaff.get(tx.ownerIdentifier);
+      const oArr = ord24ByStaff.get(tx.ownerIdentifier);
+      if (rArr && oArr) {
+        rArr[idx] += tx.netIdr;
+        oArr[idx] += 1;
       }
     }
   }
 
-  const currentMonthLabel = buckets[11]?.label || currentRef.label;
-  const prevMonthLabel = buckets[10]?.label || '';
+  const activeProspectsByStaff = new Map<string, number>();
+  for (const comp of db.b2bCompanies || []) {
+    if (comp.isArchived || comp.isCustomer) continue;
+    const status = normalizeB2bProspectStatus(comp.prospectStatus);
+    if (status === 'Reject') continue;
+    const key = (comp.assignedStaff || '').trim().toLowerCase();
+    if (!key) continue;
+    activeProspectsByStaff.set(key, (activeProspectsByStaff.get(key) || 0) + 1);
+  }
 
-  const employees: EmployeeEwsReport[] = staffUsers.map((u) => {
-    const revArr = revByStaffMonth.get(u.identifier) || new Array<number>(12).fill(0);
-    const ordArr = ordersByStaffMonth.get(u.identifier) || new Array<number>(12).fill(0);
+  const currentMonthLabel = months24[23].label;
+  const prevMonthLabel = months24[22].label;
+  const last3Label = `${months24[21].label}–${months24[23].label}`;
+  const periodLabel =
+    periodKey === 'current_month'
+      ? `Bulan Berjalan (${currentMonthLabel})`
+      : periodKey === 'last_full_month'
+      ? `Bulan Penuh Terakhir (${prevMonthLabel})`
+      : periodKey === 'rolling_3m'
+      ? `3 Bulan Terakhir (${last3Label})`
+      : `Tahunan Jan–${currentMonthLabel} (YTD)`;
 
-    const monthlyHistory: EmployeeMonthlyRevenuePoint[] = buckets.map((b, idx) => {
-      const rev = revArr[idx];
-      const pct = Math.round((rev / target) * 1000) / 10;
-      let momDeltaPct: number | null = null;
-      if (idx > 0) {
-        const prevRev = revArr[idx - 1];
-        if (prevRev > 0) {
-          momDeltaPct = Math.round(((rev - prevRev) / prevRev) * 1000) / 10;
-        } else if (rev > 0) {
-          momDeltaPct = 100;
-        } else {
-          momDeltaPct = 0;
-        }
-      }
+  const monthProgressPct = Math.round((ref.day / ref.daysInMonth) * 1000) / 10;
+
+  const rawRows: EmployeeSalesKpiRow[] = staffUsers.map((u) => {
+    const { targetIdr: empMonthlyTarget } = resolveEmployeeMonthlyRevenueTarget(db, u);
+    const rev24 = rev24ByStaff.get(u.identifier) || new Array<number>(24).fill(0);
+    const ord24 = ord24ByStaff.get(u.identifier) || new Array<number>(24).fill(0);
+
+    // 12-month history (indices 12..23)
+    const rev12 = rev24.slice(12);
+    const ord12 = ord24.slice(12);
+    const months12 = months24.slice(12);
+
+    const empProRatedMonthTarget = Math.round((empMonthlyTarget * ref.day) / ref.daysInMonth);
+
+    const monthlyHistory: EmployeeMonthlyRevenuePoint[] = months12.map((b, i) => {
+      const rev = rev12[i];
+      const pct = empMonthlyTarget > 0 ? Math.round((rev / empMonthlyTarget) * 1000) / 10 : 0;
+      const momDeltaPct = i > 0 ? calcSafePctChange(rev, rev12[i - 1]) : null;
+      const isOngoing = i === 11;
+      const paceCheck = resolveProRatedPerformanceStatus({
+        isOngoingMonth: isOngoing,
+        actualIdr: rev,
+        fullTargetIdr: empMonthlyTarget,
+        proRatedTargetIdr: empProRatedMonthTarget,
+        daysElapsed: ref.day,
+        daysInMonth: ref.daysInMonth,
+        periodLabel: b.label,
+      });
       return {
         monthKey: b.monthKey,
         label: b.label,
         revenueIdr: rev,
-        ordersCount: ordArr[idx],
+        ordersCount: ord12[i],
         targetPct: pct,
-        status: resolveEmployeeStatus(pct),
+        status: isOngoing ? paceCheck.ewsStatus : resolveEmployeeStatus(pct),
         momDeltaPct,
       };
     });
 
+    const currRev = rev24[23];
+    const prevRev = rev24[22];
+    const currOrders = ord24[23];
+    const prevOrders = ord24[22];
+
+    const momDiffIdr = currRev - prevRev;
+    const momChangePct = calcSafePctChange(currRev, prevRev);
+
+    // 3-Month Analysis (Total 3 Months Sales / Total 3 Months Target)
+    const rolling3mSalesIdr = rev24[21] + rev24[22] + rev24[23];
+    const rolling3mOrders = ord24[21] + ord24[22] + ord24[23];
+    const rolling3mTargetIdr = empMonthlyTarget * 3;
+    const rolling3mAchievementPct =
+      rolling3mTargetIdr > 0
+        ? Math.round((rolling3mSalesIdr / rolling3mTargetIdr) * 1000) / 10
+        : 0;
+    const rolling3mAvgSalesIdr = Math.round(rolling3mSalesIdr / 3);
+    const prior3mSalesIdr = rev24[18] + rev24[19] + rev24[20];
+    const rolling3mChangePct = calcSafePctChange(rolling3mSalesIdr, prior3mSalesIdr);
+
+    // YTD Sales (January of current ref.year up to ref.month)
+    const ytdSliceStart = 24 - ref.month;
+    const ytdSalesIdr = rev24.slice(ytdSliceStart).reduce((s, v) => s + v, 0);
+    const ytdOrdersCount = ord24.slice(ytdSliceStart).reduce((s, v) => s + v, 0);
+    const ytdTargetIdr = empMonthlyTarget * ref.month;
+    const ytdAchievementPct =
+      ytdTargetIdr > 0 ? Math.round((ytdSalesIdr / ytdTargetIdr) * 1000) / 10 : 0;
+
+    // Selected Period Metrics
+    let periodSalesIdr = currRev;
+    let periodOrdersCount = currOrders;
+    let periodTargetIdr = empMonthlyTarget;
+    let proRatedTargetIdr = empProRatedMonthTarget;
+    let priorYearSamePeriodSales = rev24[11];
+
+    if (periodKey === 'last_full_month') {
+      periodSalesIdr = prevRev;
+      periodOrdersCount = prevOrders;
+      periodTargetIdr = empMonthlyTarget;
+      proRatedTargetIdr = empMonthlyTarget;
+      priorYearSamePeriodSales = rev24[10];
+    } else if (periodKey === 'rolling_3m') {
+      periodSalesIdr = rolling3mSalesIdr;
+      periodOrdersCount = rolling3mOrders;
+      periodTargetIdr = rolling3mTargetIdr;
+      proRatedTargetIdr = empMonthlyTarget * 2 + empProRatedMonthTarget;
+      priorYearSamePeriodSales = rev24[9] + rev24[10] + rev24[11];
+    } else if (periodKey === 'ytd') {
+      periodSalesIdr = ytdSalesIdr;
+      periodOrdersCount = ytdOrdersCount;
+      periodTargetIdr = ytdTargetIdr;
+      proRatedTargetIdr = empMonthlyTarget * Math.max(0, ref.month - 1) + empProRatedMonthTarget;
+      const prevYearYtdStart = Math.max(0, ytdSliceStart - 12);
+      priorYearSamePeriodSales = rev24.slice(prevYearYtdStart, ytdSliceStart).reduce((s, v) => s + v, 0);
+    }
+
+    const achievementPct =
+      periodTargetIdr > 0 ? Math.round((periodSalesIdr / periodTargetIdr) * 1000) / 10 : 0;
+    const proRatedAchievementPct =
+      proRatedTargetIdr > 0 ? Math.round((periodSalesIdr / proRatedTargetIdr) * 1000) / 10 : 0;
+    const varianceIdr = periodSalesIdr - periodTargetIdr;
+    const proRatedVarianceIdr = periodSalesIdr - proRatedTargetIdr;
+
+    const yoyChangePct = calcSafePctChange(periodSalesIdr, priorYearSamePeriodSales);
+    const yoyComparisonNote =
+      yoyChangePct !== null
+        ? `${yoyChangePct >= 0 ? '+' : ''}${yoyChangePct.toFixed(1)}% vs periode sama tahun lalu (${formatIdr(priorYearSamePeriodSales)})`
+        : 'Data tahun sebelumnya belum tersedia untuk perbandingan YoY.';
+
+    const isOngoingSelected = periodKey === 'current_month';
+    const evaluated = resolveProRatedPerformanceStatus({
+      isOngoingMonth: isOngoingSelected,
+      actualIdr: periodSalesIdr,
+      fullTargetIdr: periodTargetIdr,
+      proRatedTargetIdr,
+      daysElapsed: ref.day,
+      daysInMonth: ref.daysInMonth,
+      periodLabel,
+    });
+
+    // Sustained decline analysis using full closed months if current month < 15 days elapsed
+    const useClosedWindow = ref.day < 15;
+    const wCurr = useClosedWindow ? rev24.slice(20, 23) : rev24.slice(21, 24); // [Sep,Okt,Nov] vs [Jun,Jul,Agu]
+    const wPrior = useClosedWindow ? rev24.slice(17, 20) : rev24.slice(18, 21);
+    const wCurrSum = wCurr.reduce((s, v) => s + v, 0);
+    const wPriorSum = wPrior.reduce((s, v) => s + v, 0);
+    const nonZeroMonthsCount = rev12.filter((v) => v > 0).length;
+
+    let repeatedDropsInWindow = 0;
+    if (wCurr[1] < wCurr[0]) repeatedDropsInWindow += 1;
+    if (wCurr[2] < wCurr[1]) repeatedDropsInWindow += 1;
+
+    let sustainedDeclineDetected = false;
+    let sustainedDeclineStatus = 'Stabil / Positif';
+    let sustainedDeclineNote = 'Tidak terdeteksi penurunan berulang antar periode 3 bulan.';
+
+    if (nonZeroMonthsCount < 4) {
+      sustainedDeclineStatus = 'Analisis belum mencukupi';
+      sustainedDeclineNote = `Baru tersedia ${nonZeroMonthsCount} bulan transaksi aktif (butuh min. 4–6 bulan untuk analisis tren penurunan).`;
+    } else if (wPriorSum > 0 && wCurrSum < wPriorSum * 0.85 && repeatedDropsInWindow >= 1) {
+      const dropPct = Math.round(((wPriorSum - wCurrSum) / wPriorSum) * 1000) / 10;
+      sustainedDeclineDetected = true;
+      sustainedDeclineStatus = 'Penurunan Berkelanjutan';
+      sustainedDeclineNote = `Total 3 bulan terakhir (${formatIdr(wCurrSum)}) turun ${dropPct.toFixed(1)}% vs 3 bulan sebelumnya (${formatIdr(wPriorSum)}).`;
+    } else if (wCurr[2] < wCurr[1] && wCurr[1] < wCurr[0]) {
+      sustainedDeclineDetected = true;
+      sustainedDeclineStatus = 'Penurunan Beruntun';
+      sustainedDeclineNote = `Penjualan turun beruntun selama 3 bulan (${formatIdr(wCurr[0])} → ${formatIdr(wCurr[1])} → ${formatIdr(wCurr[2])}).`;
+    } else if (wPriorSum > 0 && wCurrSum >= wPriorSum * 1.05) {
+      const gainPct = Math.round(((wCurrSum - wPriorSum) / wPriorSum) * 1000) / 10;
+      sustainedDeclineStatus = 'Meningkat';
+      sustainedDeclineNote = `Total 3 bulan terakhir (${formatIdr(wCurrSum)}) naik +${gainPct.toFixed(1)}% vs 3 bulan sebelumnya.`;
+    }
+
+    const totalRevenue12mIdr = rev12.reduce((s, v) => s + v, 0);
+    const activeMonths12 = Math.max(1, nonZeroMonthsCount);
+    const avgRevenue12mIdr = Math.round(totalRevenue12mIdr / 12);
+    const avgOrderValueIdr = periodOrdersCount > 0 ? Math.round(periodSalesIdr / periodOrdersCount) : null;
+    const activeProspectsCount = activeProspectsByStaff.get(u.identifier.toLowerCase()) || 0;
+
+    // Trend indicator based on closed/valid comparison without fake +100%
+    const refRecent = useClosedWindow ? prevRev : currRev;
+    const refPrior = useClosedWindow ? rev24[21] : prevRev;
+    const refPct = calcSafePctChange(refRecent, refPrior);
+    let trendDirection: EmployeeEwsTrend = 'Stable';
+    if (sustainedDeclineDetected || (refPct !== null && refPct <= -10)) {
+      trendDirection = 'Trending Down';
+    } else if ((refPct !== null && refPct >= 10) || (wPriorSum > 0 && wCurrSum >= wPriorSum * 1.1)) {
+      trendDirection = 'Trending Up';
+    }
+
+    // Data-backed Indonesian recommendations
+    const recommendations: string[] = [];
+    if (evaluated.statusLabel === 'Perlu Perhatian') {
+      recommendations.push(
+        `Realisasi ${formatIdr(periodSalesIdr)} (${achievementPct.toFixed(1)}% target). Prioritaskan closing ${activeProspectsCount} prospek aktif di pipeline untuk mengejar selisih ${formatIdr(Math.max(0, periodTargetIdr - periodSalesIdr))}.`
+      );
+    } else if (evaluated.statusLabel === 'Sedang Berjalan') {
+      recommendations.push(
+        `Jaga konsistensi follow-up (${activeProspectsCount} prospek aktif) agar menutup target penuh ${formatIdr(periodTargetIdr)}.`
+      );
+    } else {
+      recommendations.push(
+        `Target tercapai (${achievementPct.toFixed(1)}%). Optimalkan upsell paket furnitur & repeat order klien B2B.`
+      );
+    }
+    if (sustainedDeclineDetected) {
+      recommendations.push(
+        `Terdeteksi penurunan jangka menengah: ${sustainedDeclineNote} Evaluasi konversi penawaran & aktivitas follow-up bersama manajer.`
+      );
+    }
+    if (activeProspectsCount === 0 && evaluated.statusLabel !== 'Target Tercapai') {
+      recommendations.push(
+        'Belum ada prospek aktif non-Reject yang ditugaskan — tambahkan prospek B2B baru di wilayah DKI Jakarta.'
+      );
+    }
+    if (recommendations.length < 2) {
+      recommendations.push(
+        `Rata-rata nilai per transaksi: ${avgOrderValueIdr ? formatIdr(avgOrderValueIdr) : 'belum ada transaksi'} (rata-rata 12 bln: ${formatIdr(Math.round(totalRevenue12mIdr / activeMonths12))}/bln aktif).`
+      );
+    }
+
+    return {
+      rank: 0,
+      userId: u.id,
+      employeeCode: u.employeeCode || `EMP-${u.identifier}`,
+      identifier: u.identifier,
+      fullName: u.fullName,
+      department: u.department || 'Konsultansi & Penjualan B2B',
+      position: u.position || 'Konsultan Internal',
+      statusAccount: u.status,
+      periodSalesIdr,
+      periodOrdersCount,
+      periodTargetIdr,
+      proRatedTargetIdr,
+      achievementPct,
+      proRatedAchievementPct,
+      varianceIdr,
+      proRatedVarianceIdr,
+      momChangePct,
+      momDiffIdr,
+      prevMonthSalesIdr: prevRev,
+      rolling3mSalesIdr,
+      rolling3mTargetIdr,
+      rolling3mAchievementPct,
+      rolling3mAvgSalesIdr,
+      prior3mSalesIdr,
+      rolling3mChangePct,
+      ytdSalesIdr,
+      ytdTargetIdr,
+      ytdAchievementPct,
+      yoyChangePct,
+      yoyComparisonNote,
+      statusLabel: evaluated.statusLabel,
+      statusReason: evaluated.reason,
+      sustainedDeclineDetected,
+      sustainedDeclineStatus,
+      sustainedDeclineNote,
+      activeProspectsCount,
+      avgOrderValueIdr,
+      avgRevenue12mIdr,
+      totalRevenue12mIdr,
+      trendDirection,
+      monthlyHistory,
+      recommendations,
+    };
+  });
+
+  // Deterministic ranking: highest achievement % first -> highest sales -> alphabetical
+  rawRows.sort(
+    (a, b) =>
+      b.achievementPct - a.achievementPct ||
+      b.periodSalesIdr - a.periodSalesIdr ||
+      a.fullName.localeCompare(b.fullName)
+  );
+  rawRows.forEach((row, idx) => {
+    row.rank = idx + 1;
+  });
+
+  const totalSalesIdr = rawRows.reduce((s, r) => s + r.periodSalesIdr, 0);
+  const totalTargetIdr = rawRows.reduce((s, r) => s + r.periodTargetIdr, 0);
+  const totalProRatedTargetIdr = rawRows.reduce((s, r) => s + r.proRatedTargetIdr, 0);
+  const teamAchievementPct =
+    totalTargetIdr > 0 ? Math.round((totalSalesIdr / totalTargetIdr) * 1000) / 10 : 0;
+  const teamProRatedAchievementPct =
+    totalProRatedTargetIdr > 0 ? Math.round((totalSalesIdr / totalProRatedTargetIdr) * 1000) / 10 : 0;
+  const teamVarianceIdr = totalSalesIdr - totalTargetIdr;
+
+  const currTeamMonth = companyRev24[23];
+  const prevTeamMonth = companyRev24[22];
+  const prevPeriodSalesIdr =
+    periodKey === 'current_month'
+      ? prevTeamMonth
+      : periodKey === 'last_full_month'
+      ? companyRev24[21]
+      : periodKey === 'rolling_3m'
+      ? companyRev24[18] + companyRev24[19] + companyRev24[20]
+      : companyRev24.slice(Math.max(0, 24 - ref.month - 12), 24 - ref.month).reduce((s, v) => s + v, 0);
+
+  const momTeamChangePct = calcSafePctChange(currTeamMonth, prevTeamMonth);
+
+  const rolling3mTeamSalesIdr = rawRows.reduce((s, r) => s + r.rolling3mSalesIdr, 0);
+  const rolling3mTeamTargetIdr = rawRows.reduce((s, r) => s + r.rolling3mTargetIdr, 0);
+  const rolling3mTeamPct =
+    rolling3mTeamTargetIdr > 0
+      ? Math.round((rolling3mTeamSalesIdr / rolling3mTeamTargetIdr) * 1000) / 10
+      : 0;
+
+  const ytdTeamSalesIdr = rawRows.reduce((s, r) => s + r.ytdSalesIdr, 0);
+  const ytdTeamTargetIdr = rawRows.reduce((s, r) => s + r.ytdTargetIdr, 0);
+  const ytdTeamPct =
+    ytdTeamTargetIdr > 0 ? Math.round((ytdTeamSalesIdr / ytdTeamTargetIdr) * 1000) / 10 : 0;
+
+  const prevYearPeriodTeam =
+    periodKey === 'current_month'
+      ? companyRev24[11]
+      : periodKey === 'last_full_month'
+      ? companyRev24[10]
+      : periodKey === 'rolling_3m'
+      ? companyRev24[9] + companyRev24[10] + companyRev24[11]
+      : companyRev24.slice(Math.max(0, 24 - ref.month - 12), 24 - ref.month).reduce((s, v) => s + v, 0);
+
+  const yoyTeamChangePct = calcSafePctChange(totalSalesIdr, prevYearPeriodTeam);
+  const yoyTeamNote =
+    yoyTeamChangePct !== null
+      ? `${yoyTeamChangePct >= 0 ? '+' : ''}${yoyTeamChangePct.toFixed(1)}% vs periode sama tahun lalu`
+      : 'Data tahun sebelumnya belum tersedia (YoY belum dapat dihitung).';
+
+  const company12MonthTrend = months24.slice(12).map((m, idx) => ({
+    monthKey: m.monthKey,
+    label: m.label,
+    revenueIdr: companyRev24[12 + idx],
+    targetTotalIdr: defaultTargetIdr * Math.max(1, rawRows.length),
+    ordersCount: companyOrd24[12 + idx],
+  }));
+
+  return {
+    periodKey,
+    periodLabel,
+    currentMonthKey: ref.monthKey,
+    currentMonthLabel,
+    prevMonthLabel,
+    daysElapsedInCurrentMonth: ref.day,
+    totalDaysInCurrentMonth: ref.daysInMonth,
+    monthProgressPct,
+    targetPerEmployeeIdr: defaultTargetIdr,
+    targetSourceNote: defaultTargetNote,
+    totalSalesIdr,
+    totalTargetIdr,
+    totalProRatedTargetIdr,
+    teamAchievementPct,
+    teamProRatedAchievementPct,
+    teamVarianceIdr,
+    prevPeriodSalesIdr,
+    momTeamChangePct,
+    rolling3mTeamSalesIdr,
+    rolling3mTeamTargetIdr,
+    rolling3mTeamPct,
+    ytdTeamSalesIdr,
+    ytdTeamTargetIdr,
+    ytdTeamPct,
+    yoyTeamChangePct,
+    yoyTeamNote,
+    achievedCount: rawRows.filter((r) => r.statusLabel === 'Target Tercapai').length,
+    onTrackCount: rawRows.filter((r) => r.statusLabel === 'Sedang Berjalan').length,
+    needsAttentionCount: rawRows.filter((r) => r.statusLabel === 'Perlu Perhatian').length,
+    sustainedDeclineCount: rawRows.filter((r) => r.sustainedDeclineDetected).length,
+    employees: rawRows,
+    company12MonthTrend,
+  };
+}
+
+/**
+ * Early Warning Karyawan (Admin-Only) disinkronkan langsung dengan Engine KPI Pro-Rated & Penurunan 3-Bulan
+ * agar tidak pernah ada angka atau status ganda yang bertentangan.
+ */
+export function evaluateEmployeeRevenueWarnings(
+  db: MagnumCrmDatabase,
+  nowMs: number = Date.now()
+): CompanyEwsMonitoringSummary {
+  const kpiSummary = computeEmployeeSalesKpiSummary(db, 'current_month', nowMs);
+
+  const employees: EmployeeEwsReport[] = kpiSummary.employees.map((row) => {
+    const monthlyHistory = row.monthlyHistory;
     const curr = monthlyHistory[11];
     const prev = monthlyHistory[10];
-    const totalRevenue12mIdr = revArr.reduce((s, v) => s + v, 0);
-    const avgRevenue12mIdr = Math.round(totalRevenue12mIdr / 12);
 
     let highestPoint = monthlyHistory[0];
     let lowestPoint = monthlyHistory[0];
@@ -1608,188 +2175,162 @@ export function evaluateEmployeeRevenueWarnings(
       if (pt.revenueIdr <= lowestPoint.revenueIdr) lowestPoint = pt;
     }
 
-    const momDiffIdr = curr.revenueIdr - prev.revenueIdr;
-    const momChangePct = curr.momDeltaPct;
-
-    // Count trailing consecutive MoM drops ending at current month
     let consecutiveDeclineMonths = 0;
     for (let i = 11; i >= 1; i--) {
-      if (revArr[i] < revArr[i - 1]) {
+      if (monthlyHistory[i].revenueIdr < monthlyHistory[i - 1].revenueIdr) {
         consecutiveDeclineMonths += 1;
       } else {
         break;
       }
     }
 
-    const isDecliningMom = curr.revenueIdr < prev.revenueIdr;
-    const isAchievementDropping = curr.targetPct < prev.targetPct;
-    const isFarBelow12mAvg = avgRevenue12mIdr > 0 && curr.revenueIdr < avgRevenue12mIdr * 0.75;
+    // Notice: if current month is early (daysElapsed < 15), do not treat partial month < prev full month as MoM failure
+    const isDecliningMom =
+      kpiSummary.daysElapsedInCurrentMonth >= 15 && curr.revenueIdr < prev.revenueIdr;
+    const isAchievementDropping =
+      kpiSummary.daysElapsedInCurrentMonth >= 15 && curr.targetPct < prev.targetPct;
+    const isFarBelow12mAvg =
+      kpiSummary.daysElapsedInCurrentMonth >= 15 &&
+      row.avgRevenue12mIdr > 0 &&
+      curr.revenueIdr < row.avgRevenue12mIdr * 0.75;
 
-    let trendDirection: EmployeeEwsTrend = 'Stable';
-    if (consecutiveDeclineMonths >= 2 || (momChangePct !== null && momChangePct <= -5)) {
-      trendDirection = 'Trending Down';
-    } else if (
-      (momChangePct !== null && momChangePct >= 5) ||
-      (avgRevenue12mIdr > 0 && curr.revenueIdr >= avgRevenue12mIdr * 1.05 && curr.revenueIdr >= prev.revenueIdr)
-    ) {
-      trendDirection = 'Trending Up';
-    }
+    const ewsStatus: EmployeeEwsStatus =
+      row.statusLabel === 'Target Tercapai'
+        ? 'Achieved'
+        : row.statusLabel === 'Sedang Berjalan'
+        ? 'Warning'
+        : 'Critical';
 
     const activeWarnings: EmployeeDeclineWarning[] = [];
-    if (curr.status === 'Critical') {
+    if (row.statusLabel === 'Perlu Perhatian') {
       activeWarnings.push({
-        id: `target-crit:${u.identifier}:${curr.monthKey}`,
-        employeeIdentifier: u.identifier,
-        employeeName: u.fullName,
+        id: `target-pace:${row.identifier}:${curr.monthKey}`,
+        employeeIdentifier: row.identifier,
+        employeeName: row.fullName,
         triggerType: 'TARGET_CRITICAL',
         severity: 'Critical',
-        title: `Pencapaian Critical (${curr.targetPct.toFixed(1)}% dari Target)`,
-        detail: `Pendapatan ${curr.label} sebesar ${formatIdr(curr.revenueIdr)} masih di bawah 75% target minimum Rp30.000.000.`,
-        monthLabel: curr.label,
-      });
-    } else if (curr.status === 'Warning') {
-      activeWarnings.push({
-        id: `target-warn:${u.identifier}:${curr.monthKey}`,
-        employeeIdentifier: u.identifier,
-        employeeName: u.fullName,
-        triggerType: 'TARGET_WARNING',
-        severity: 'Warning',
-        title: `Pencapaian Warning (${curr.targetPct.toFixed(1)}% dari Target)`,
-        detail: `Pendapatan ${curr.label} sebesar ${formatIdr(curr.revenueIdr)} belum mencapai target Rp30.000.000.`,
+        title: `Perlu Perhatian: Tertinggal Laju Target ${curr.label}`,
+        detail: row.statusReason,
         monthLabel: curr.label,
       });
     }
 
-    if (consecutiveDeclineMonths >= 2) {
+    if (row.sustainedDeclineDetected) {
       activeWarnings.push({
-        id: `consec-drop:${u.identifier}:${curr.monthKey}`,
-        employeeIdentifier: u.identifier,
-        employeeName: u.fullName,
+        id: `sustained-drop:${row.identifier}:${curr.monthKey}`,
+        employeeIdentifier: row.identifier,
+        employeeName: row.fullName,
         triggerType: 'CONSECUTIVE_DROP',
         severity: 'Critical',
-        title: `Penurunan Pendapatan ${consecutiveDeclineMonths + 1} Bulan Berturut-turut`,
-        detail: `Pendapatan terus turun selama ${consecutiveDeclineMonths} periode MoM berturut-turut hingga ${curr.label} (${formatIdr(curr.revenueIdr)}).`,
+        title: row.sustainedDeclineStatus,
+        detail: row.sustainedDeclineNote,
         monthLabel: curr.label,
       });
     } else if (isDecliningMom) {
       activeWarnings.push({
-        id: `mom-drop:${u.identifier}:${curr.monthKey}`,
-        employeeIdentifier: u.identifier,
-        employeeName: u.fullName,
+        id: `mom-drop:${row.identifier}:${curr.monthKey}`,
+        employeeIdentifier: row.identifier,
+        employeeName: row.fullName,
         triggerType: 'MOM_DROP',
         severity: 'Warning',
-        title: `Pendapatan Menurun Dibanding Bulan Sebelumnya (${prev.label})`,
-        detail: `Turun ${formatIdr(Math.abs(momDiffIdr))} (${momChangePct !== null ? `${momChangePct.toFixed(1)}%` : '0%'}) dari ${formatIdr(prev.revenueIdr)} menjadi ${formatIdr(curr.revenueIdr)}.`,
-        monthLabel: curr.label,
-      });
-    }
-
-    if (isAchievementDropping && !isDecliningMom) {
-      activeWarnings.push({
-        id: `pct-drop:${u.identifier}:${curr.monthKey}`,
-        employeeIdentifier: u.identifier,
-        employeeName: u.fullName,
-        triggerType: 'TARGET_PCT_DROP',
-        severity: 'Warning',
-        title: 'Penurunan Persentase Pencapaian Target',
-        detail: `Pencapaian target turun dari ${prev.targetPct.toFixed(1)}% (${prev.label}) menjadi ${curr.targetPct.toFixed(1)}% (${curr.label}).`,
+        title: `Pendapatan Menurun Dibanding ${prev.label}`,
+        detail: `Turun ${formatIdr(Math.abs(row.momDiffIdr))} dari ${formatIdr(prev.revenueIdr)} menjadi ${formatIdr(curr.revenueIdr)}.`,
         monthLabel: curr.label,
       });
     }
 
     if (isFarBelow12mAvg) {
       activeWarnings.push({
-        id: `below-avg:${u.identifier}:${curr.monthKey}`,
-        employeeIdentifier: u.identifier,
-        employeeName: u.fullName,
+        id: `below-avg:${row.identifier}:${curr.monthKey}`,
+        employeeIdentifier: row.identifier,
+        employeeName: row.fullName,
         triggerType: 'BELOW_AVG_12M',
-        severity: 'Critical',
-        title: 'Pendapatan Jauh di Bawah Rata-rata 12 Bulan',
-        detail: `Pendapatan bulan ini (${formatIdr(curr.revenueIdr)}) berada di bawah 75% rata-rata 12 bulan terakhir (${formatIdr(avgRevenue12mIdr)}).`,
+        severity: 'Warning',
+        title: 'Realisasi di Bawah Rata-rata 12 Bulan',
+        detail: `Realisasi saat ini (${formatIdr(curr.revenueIdr)}) di bawah 75% rata-rata 12 bulan (${formatIdr(row.avgRevenue12mIdr)}).`,
         monthLabel: curr.label,
       });
     }
 
-    // Build chronological 12-month warning history from historical data
+    // Closed historical warnings (indices 0..10) + active month warning if behind pace
     const warningHistory: EmployeeDeclineWarning[] = [];
     for (let i = 11; i >= 0; i--) {
       const pt = monthlyHistory[i];
+      const isOngoing = i === 11;
+      if (isOngoing) {
+        if (row.statusLabel === 'Perlu Perhatian') {
+          warningHistory.push({
+            id: `hist-pace:${row.identifier}:${pt.monthKey}`,
+            employeeIdentifier: row.identifier,
+            employeeName: row.fullName,
+            triggerType: 'TARGET_CRITICAL',
+            severity: 'Critical',
+            title: `Laju Tertinggal — ${pt.label} (${row.proRatedAchievementPct.toFixed(0)}% progres)`,
+            detail: row.statusReason,
+            monthLabel: pt.label,
+          });
+        }
+        continue;
+      }
       if (pt.status === 'Critical') {
         warningHistory.push({
-          id: `hist-crit:${u.identifier}:${pt.monthKey}`,
-          employeeIdentifier: u.identifier,
-          employeeName: u.fullName,
+          id: `hist-crit:${row.identifier}:${pt.monthKey}`,
+          employeeIdentifier: row.identifier,
+          employeeName: row.fullName,
           triggerType: 'TARGET_CRITICAL',
           severity: 'Critical',
-          title: `Target Critical — ${pt.label} (${pt.targetPct.toFixed(1)}%)`,
-          detail: `Realisasi ${formatIdr(pt.revenueIdr)} dari target ${formatIdr(target)} (${pt.ordersCount} transaksi).`,
+          title: `Di Bawah Target — ${pt.label} (${pt.targetPct.toFixed(1)}%)`,
+          detail: `Realisasi ${formatIdr(pt.revenueIdr)} dari target ${formatIdr(row.periodTargetIdr)} (${pt.ordersCount} transaksi).`,
           monthLabel: pt.label,
         });
       } else if (pt.status === 'Warning') {
         warningHistory.push({
-          id: `hist-warn:${u.identifier}:${pt.monthKey}`,
-          employeeIdentifier: u.identifier,
-          employeeName: u.fullName,
+          id: `hist-warn:${row.identifier}:${pt.monthKey}`,
+          employeeIdentifier: row.identifier,
+          employeeName: row.fullName,
           triggerType: 'TARGET_WARNING',
           severity: 'Warning',
-          title: `Target Warning — ${pt.label} (${pt.targetPct.toFixed(1)}%)`,
-          detail: `Realisasi ${formatIdr(pt.revenueIdr)} dari target ${formatIdr(target)} (${pt.ordersCount} transaksi).`,
+          title: `Mendekati Target — ${pt.label} (${pt.targetPct.toFixed(1)}%)`,
+          detail: `Realisasi ${formatIdr(pt.revenueIdr)} dari target ${formatIdr(row.periodTargetIdr)} (${pt.ordersCount} transaksi).`,
           monthLabel: pt.label,
         });
       }
-      if (i > 0 && revArr[i] < revArr[i - 1]) {
-        const dropAmt = revArr[i - 1] - revArr[i];
+      if (i > 0 && monthlyHistory[i].revenueIdr < monthlyHistory[i - 1].revenueIdr && monthlyHistory[i - 1].revenueIdr > 0) {
+        const dropAmt = monthlyHistory[i - 1].revenueIdr - pt.revenueIdr;
         warningHistory.push({
-          id: `hist-mom:${u.identifier}:${pt.monthKey}`,
-          employeeIdentifier: u.identifier,
-          employeeName: u.fullName,
+          id: `hist-mom:${row.identifier}:${pt.monthKey}`,
+          employeeIdentifier: row.identifier,
+          employeeName: row.fullName,
           triggerType: 'MOM_DROP',
-          severity: i >= 2 && revArr[i - 1] < revArr[i - 2] ? 'Critical' : 'Warning',
+          severity: i >= 2 && monthlyHistory[i - 1].revenueIdr < monthlyHistory[i - 2].revenueIdr ? 'Critical' : 'Warning',
           title: `Penurunan MoM — ${pt.label}`,
-          detail: `Turun ${formatIdr(dropAmt)} dibandingkan ${monthlyHistory[i - 1].label} (${formatIdr(revArr[i - 1])}).`,
+          detail: `Turun ${formatIdr(dropAmt)} dibandingkan ${monthlyHistory[i - 1].label} (${formatIdr(monthlyHistory[i - 1].revenueIdr)}).`,
           monthLabel: pt.label,
         });
       }
-    }
-
-    // Automated tailored recommendations
-    const recommendations: string[] = [];
-    if (curr.status === 'Critical') {
-      recommendations.push('Evaluasi performa penjualan dan audit pipeline prospek yang sedang berjalan.');
-      recommendations.push('Berikan pendampingan atau pelatihan intensif teknik closing B2B bersama manajer.');
-      recommendations.push('Periksa jumlah prospek pelanggan aktif dan tambah sumber lead baru setiap minggu.');
-    } else if (curr.status === 'Warning') {
-      recommendations.push('Tingkatkan aktivitas follow-up pelanggan untuk prospek tahap Negosiasi & Follow Up.');
-      recommendations.push('Evaluasi strategi penjualan dan tawarkan paket furnitur atau insentif termin B2B.');
-    }
-    if (consecutiveDeclineMonths >= 2 || isDecliningMom) {
-      recommendations.push('Evaluasi strategi penjualan untuk membalikkan tren penurunan pendapatan bulanan.');
-    }
-    if (isFarBelow12mAvg) {
-      recommendations.push('Lakukan review mingguan konversi pelanggan lama (repeat order) dan prospek tertunda.');
-    }
-    if (recommendations.length === 0) {
-      recommendations.push('Pertahankan konsistensi follow-up dan maksimalkan upsell ke klien Repeat Order.');
-      recommendations.push('Jaga tingkat konversi prospek di atas target Rp30.000.000 per bulan.');
     }
 
     return {
-      userId: u.id,
-      employeeCode: u.employeeCode || `EMP-${u.identifier}`,
-      identifier: u.identifier,
-      fullName: u.fullName,
-      department: u.department || 'Konsultansi & Penjualan B2B',
-      position: u.position || 'Konsultan Internal',
-      statusAccount: u.status,
-      targetRevenueIdr: target,
-      actualRevenueIdr: curr.revenueIdr,
-      prevMonthRevenueIdr: prev.revenueIdr,
-      achievementPct: curr.targetPct,
+      userId: row.userId,
+      employeeCode: row.employeeCode,
+      identifier: row.identifier,
+      fullName: row.fullName,
+      department: row.department,
+      position: row.position,
+      statusAccount: row.statusAccount,
+      targetRevenueIdr: row.periodTargetIdr,
+      actualRevenueIdr: row.periodSalesIdr,
+      prevMonthRevenueIdr: row.prevMonthSalesIdr,
+      achievementPct: row.achievementPct,
       prevAchievementPct: prev.targetPct,
-      ewsStatus: curr.status,
+      ewsStatus,
+      proRatedTargetIdr: row.proRatedTargetIdr,
+      proRatedAchievementPct: row.proRatedAchievementPct,
+      statusLabel: row.statusLabel,
+      statusReason: row.statusReason,
       monthlyHistory,
-      totalRevenue12mIdr,
-      avgRevenue12mIdr,
+      totalRevenue12mIdr: row.totalRevenue12mIdr,
+      avgRevenue12mIdr: row.avgRevenue12mIdr,
       highestMonth: {
         monthKey: highestPoint.monthKey,
         label: highestPoint.label,
@@ -1800,20 +2341,20 @@ export function evaluateEmployeeRevenueWarnings(
         label: lowestPoint.label,
         revenueIdr: lowestPoint.revenueIdr,
       },
-      momDiffIdr,
-      momChangePct,
-      trendDirection,
+      momDiffIdr: row.momDiffIdr,
+      momChangePct: row.momChangePct,
+      trendDirection: row.trendDirection,
       isDecliningMom,
       consecutiveDeclineMonths,
       isAchievementDropping,
       isFarBelow12mAvg,
       activeWarnings,
       warningHistory,
-      recommendations: Array.from(new Set(recommendations)),
+      recommendations: row.recommendations,
     };
   });
 
-  // Sort Critical -> Warning -> Achieved, then lower achievement first so high-risk employees are visible immediately
+  // In EWS monitoring, surface employees needing attention first while preserving deterministic sort
   const statusOrder: Record<EmployeeEwsStatus, number> = { Critical: 0, Warning: 1, Achieved: 2 };
   employees.sort(
     (a, b) =>
@@ -1826,31 +2367,22 @@ export function evaluateEmployeeRevenueWarnings(
   const warningCount = employees.filter((e) => e.ewsStatus === 'Warning').length;
   const criticalCount = employees.filter((e) => e.ewsStatus === 'Critical').length;
   const belowTargetCount = warningCount + criticalCount;
-  const totalCurrentMonthRevenueIdr = employees.reduce((s, e) => s + e.actualRevenueIdr, 0);
+  const totalCurrentMonthRevenueIdr = kpiSummary.totalSalesIdr;
   const avgEmployeeRevenueIdr =
     employees.length > 0 ? Math.round(totalCurrentMonthRevenueIdr / employees.length) : 0;
 
-  const dashboardAlerts: EmployeeDeclineWarning[] = [];
-  for (const emp of employees) {
-    for (const w of emp.activeWarnings) {
-      dashboardAlerts.push(w);
-    }
-  }
-  dashboardAlerts.sort((a, b) => (a.severity === 'Critical' ? -1 : 1) - (b.severity === 'Critical' ? -1 : 1));
-
-  const company12MonthTrend = buckets.map((b, idx) => ({
-    monthKey: b.monthKey,
-    label: b.label,
-    revenueIdr: companyRevByMonth[idx],
-    targetTotalIdr: target * Math.max(1, employees.length),
-    ordersCount: companyOrdersByMonth[idx],
-  }));
+  const dashboardAlerts = employees
+    .flatMap((e) => e.activeWarnings)
+    .sort((a, b) => (a.severity === 'Critical' ? -1 : 1) - (b.severity === 'Critical' ? -1 : 1));
 
   return {
-    currentMonthKey: currentRef.monthKey,
-    currentMonthLabel,
-    prevMonthLabel,
-    targetPerEmployeeIdr: target,
+    currentMonthKey: kpiSummary.currentMonthKey,
+    currentMonthLabel: kpiSummary.currentMonthLabel,
+    prevMonthLabel: kpiSummary.prevMonthLabel,
+    daysElapsed: kpiSummary.daysElapsedInCurrentMonth,
+    daysInMonth: kpiSummary.totalDaysInCurrentMonth,
+    targetPerEmployeeIdr: kpiSummary.targetPerEmployeeIdr,
+    totalProRatedTargetIdr: kpiSummary.totalProRatedTargetIdr,
     totalEmployees: employees.length,
     achievedCount,
     belowTargetCount,
@@ -1858,8 +2390,891 @@ export function evaluateEmployeeRevenueWarnings(
     criticalCount,
     avgEmployeeRevenueIdr,
     totalCurrentMonthRevenueIdr,
-    company12MonthTrend,
+    company12MonthTrend: kpiSummary.company12MonthTrend,
     dashboardAlerts,
     employees,
   };
 }
+
+// =============================================================================
+// DATA QUALITY AUDIT & RECONCILIATION (INSPIRED BY VALIDATION.PY & QUALITY_CHECKS)
+// =============================================================================
+
+export function auditTransactionDataQuality(
+  db: MagnumCrmDatabase,
+  nowMs: number = Date.now()
+): DataQualityAuditResult {
+  const productIds = new Set((db.products || []).map((p) => p.id));
+  const productNames = new Set((db.products || []).map((p) => p.name.trim().toLowerCase()));
+  const staffMap = new Map(
+    (db.users || []).filter((u) => u.role === 'staff').map((u) => [u.identifier.toLowerCase(), u])
+  );
+  const flaggedRecords: DataQualityFlaggedRecord[] = [];
+  const counts: Record<string, number> = {
+    'DQ-01': 0, // duplicate order no
+    'DQ-02': 0, // canceled
+    'DQ-03': 0, // unpaid / pending
+    'DQ-04': 0, // zero/negative amount or qty
+    'DQ-05': 0, // missing or unknown staff
+    'DQ-06': 0, // orphan/unknown product
+    'DQ-07': 0, // missing/future/unreasonable date
+    'DQ-08': 0, // gross/discount/net mismatch or discount > 60%
+    'DQ-09': 0, // staff assignment mismatch (order.createdBy !== company.assignedStaff) or inactive staff
+    'DQ-10': 0, // customer target/non-Jakarta or prospect anomalies
+  };
+
+  const seenNumbers = new Map<string, string>();
+  const pushFlag = (item: DataQualityFlaggedRecord) => {
+    counts[item.ruleId] = (counts[item.ruleId] || 0) + 1;
+    flaggedRecords.push(item);
+  };
+
+  const tomorrowMs = nowMs + 86400000;
+  let totalRawRecords = 0;
+  let rawDbValidNetRevenueIdr = 0;
+
+  for (const comp of db.b2bCompanies || []) {
+    if (comp.isArchived) continue;
+    if (comp.isCustomer && !isJakartaCity(comp.city)) {
+      pushFlag({
+        id: `DQ10-LOC-${comp.id}`,
+        ruleId: 'DQ-10',
+        severity: 'Info',
+        source: 'B2B',
+        referenceNo: `COMP-${comp.id}`,
+        entityName: comp.ptName,
+        orderDate: comp.approvedAt || comp.createdAt,
+        amountIdr: 0,
+        reason: `Wilayah "${comp.city || '-'}" berada di luar cakupan DKI Jakarta (otomatis dikecualikan dari tren lokasi Jakarta).`,
+        actionTaken: 'Dikecualikan dari analisis wilayah Jakarta',
+      });
+    }
+
+    for (const ord of comp.orders || []) {
+      totalRawRecords += 1;
+      const refNo = ord.orderNumber || `B2B-${comp.id}-${ord.id}`;
+      const dateStr = ord.orderDate || ord.createdAt || '-';
+      const net = Number(ord.netAmountIdr) || 0;
+      const gross = Number(ord.grossAmountIdr) || 0;
+      const discPct = Number(ord.discountPercent) || 0;
+      const qty = Number(ord.qty) || 0;
+
+      // DQ-01: Duplicate order number
+      const isDuplicate = seenNumbers.has(refNo);
+      if (isDuplicate) {
+        pushFlag({
+          id: `DQ01-${comp.id}-${ord.id}`,
+          ruleId: 'DQ-01',
+          severity: 'Tinggi',
+          source: 'B2B',
+          referenceNo: refNo,
+          entityName: comp.ptName,
+          orderDate: dateStr,
+          amountIdr: net,
+          reason: `Nomor transaksi ganda (sudah muncul sebelumnya pada ${seenNumbers.get(refNo)}).`,
+          actionTaken: 'Dihitung 1x (duplikat diisolasi dari total KPI)',
+        });
+      } else {
+        seenNumbers.set(refNo, comp.ptName);
+      }
+
+      // DQ-02: Canceled
+      if (ord.paymentStatus === 'Dibatalkan') {
+        pushFlag({
+          id: `DQ02-${comp.id}-${ord.id}`,
+          ruleId: 'DQ-02',
+          severity: 'Info',
+          source: 'B2B',
+          referenceNo: refNo,
+          entityName: comp.ptName,
+          orderDate: dateStr,
+          amountIdr: net,
+          reason: 'Transaksi berstatus Dibatalkan.',
+          actionTaken: 'Dikecualikan dari penjualan bersih KPI & target karyawan',
+        });
+      }
+
+      // DQ-03: Pending payment
+      if (ord.paymentStatus === 'Menunggu Pembayaran') {
+        pushFlag({
+          id: `DQ03-${comp.id}-${ord.id}`,
+          ruleId: 'DQ-03',
+          severity: 'Info',
+          source: 'B2B',
+          referenceNo: refNo,
+          entityName: comp.ptName,
+          orderDate: dateStr,
+          amountIdr: net,
+          reason: 'Transaksi berstatus Menunggu Pembayaran (belum lunas/termin berjalan).',
+          actionTaken: 'Belum dihitung ke realisasi penjualan bersih',
+        });
+      }
+
+      // DQ-04: Empty / zero / negative amounts or qty
+      if (net <= 0 || qty <= 0) {
+        pushFlag({
+          id: `DQ04-${comp.id}-${ord.id}`,
+          ruleId: 'DQ-04',
+          severity: 'Kritis',
+          source: 'B2B',
+          referenceNo: refNo,
+          entityName: comp.ptName,
+          orderDate: dateStr,
+          amountIdr: net,
+          reason: `Nilai penjualan (${formatIdr(net)}) atau kuantitas (${qty}) bernilai nol/negatif.`,
+          actionTaken: 'Dikecualikan dari KPI penjualan',
+        });
+      }
+
+      // DQ-05: Missing or unknown responsible staff
+      const creatorKey = (ord.createdBy || '').trim().toLowerCase();
+      const assignedKey = (comp.assignedStaff || '').trim().toLowerCase();
+      if (!staffMap.has(creatorKey) && !staffMap.has(assignedKey)) {
+        pushFlag({
+          id: `DQ05-${comp.id}-${ord.id}`,
+          ruleId: 'DQ-05',
+          severity: 'Tinggi',
+          source: 'B2B',
+          referenceNo: refNo,
+          entityName: comp.ptName,
+          orderDate: dateStr,
+          amountIdr: net,
+          reason: `Staf penanggung jawab tidak dikenali (createdBy="${ord.createdBy || '-'}", PIC="${comp.assignedStaff || '-'}").`,
+          actionTaken: 'Perlu penetapan staf valid agar tercatat di KPI karyawan',
+        });
+      } else if (
+        creatorKey &&
+        assignedKey &&
+        creatorKey !== assignedKey &&
+        staffMap.has(creatorKey) &&
+        staffMap.has(assignedKey)
+      ) {
+        // DQ-09: Staff attribution mismatch
+        pushFlag({
+          id: `DQ09-${comp.id}-${ord.id}`,
+          ruleId: 'DQ-09',
+          severity: 'Sedang',
+          source: 'B2B',
+          referenceNo: refNo,
+          entityName: comp.ptName,
+          orderDate: dateStr,
+          amountIdr: net,
+          reason: `Pembuat transaksi (${ord.createdBy}) berbeda dengan PIC perusahaan (${comp.assignedStaff}).`,
+          actionTaken: `KPI dikreditkan ke pembuat transaksi (${ord.createdBy})`,
+        });
+      }
+
+      // DQ-06: Unknown product
+      const prodMatch =
+        (ord.productId && productIds.has(ord.productId)) ||
+        productNames.has((ord.productName || '').trim().toLowerCase());
+      if (!prodMatch) {
+        pushFlag({
+          id: `DQ06-${comp.id}-${ord.id}`,
+          ruleId: 'DQ-06',
+          severity: 'Sedang',
+          source: 'B2B',
+          referenceNo: refNo,
+          entityName: comp.ptName,
+          orderDate: dateStr,
+          amountIdr: net,
+          reason: `Produk "${ord.productName || '-'}" tidak cocok dengan katalog SKU resmi.`,
+          actionTaken: 'Ditandai untuk sinkronisasi produk',
+        });
+      }
+
+      // DQ-07: Missing or future date
+      const parsedMs = parseCrmDateMs(ord.orderDate || ord.createdAt, ord.orderDateMs, -1);
+      if (parsedMs <= 0 || parsedMs > tomorrowMs) {
+        pushFlag({
+          id: `DQ07-${comp.id}-${ord.id}`,
+          ruleId: 'DQ-07',
+          severity: 'Tinggi',
+          source: 'B2B',
+          referenceNo: refNo,
+          entityName: comp.ptName,
+          orderDate: dateStr,
+          amountIdr: net,
+          reason: parsedMs <= 0 ? 'Tanggal transaksi tidak valid atau kosong.' : 'Tanggal transaksi berada di masa depan.',
+          actionTaken: 'Periksa tanggal faktur transaksi',
+        });
+      }
+
+      // DQ-08: Gross vs discount vs net mismatch
+      const expectedMinNet = Math.round(gross * (1 - Math.max(0, discPct) / 100));
+      if (discPct < 0 || discPct > 60 || gross < net || (gross > 0 && Math.abs(expectedMinNet - net) > Math.max(5000, gross * 0.02))) {
+        pushFlag({
+          id: `DQ08-${comp.id}-${ord.id}`,
+          ruleId: 'DQ-08',
+          severity: 'Sedang',
+          source: 'B2B',
+          referenceNo: refNo,
+          entityName: comp.ptName,
+          orderDate: dateStr,
+          amountIdr: net,
+          reason: `Selisih bruto (${formatIdr(gross)}) dengan diskon ${discPct}% vs neto (${formatIdr(net)}).`,
+          actionTaken: 'Ditandai untuk verifikasi nilai transaksi',
+        });
+      }
+
+      if (comp.isCustomer && isCompletedPaidOrder(ord) && !isDuplicate && net > 0 && qty > 0) {
+        rawDbValidNetRevenueIdr += net;
+      }
+    }
+  }
+
+  for (const sOrd of db.orders || []) {
+    totalRawRecords += 1;
+    const refNo = sOrd.orderNumber;
+    const isDuplicate = seenNumbers.has(refNo);
+    const itemsNet = Math.max(0, Math.round(Number(sOrd.totalAmount) || 0) - Math.max(0, Number(sOrd.shippingFee) || 0));
+    if (isDuplicate) {
+      pushFlag({
+        id: `DQ01-STORE-${refNo}`,
+        ruleId: 'DQ-01',
+        severity: 'Tinggi',
+        source: 'Toko',
+        referenceNo: refNo,
+        entityName: sOrd.customerName,
+        orderDate: sOrd.createdAt,
+        amountIdr: itemsNet,
+        reason: 'Nomor pesanan toko terdeteksi ganda.',
+        actionTaken: 'Dihitung 1x dalam agregasi penjualan',
+      });
+    } else {
+      seenNumbers.set(refNo, sOrd.customerName);
+    }
+
+    if (sOrd.paymentStatus === 'Dibatalkan') {
+      pushFlag({
+        id: `DQ02-STORE-${refNo}`,
+        ruleId: 'DQ-02',
+        severity: 'Info',
+        source: 'Toko',
+        referenceNo: refNo,
+        entityName: sOrd.customerName,
+        orderDate: sOrd.createdAt,
+        amountIdr: itemsNet,
+        reason: 'Pesanan toko berstatus Dibatalkan.',
+        actionTaken: 'Dikecualikan dari penjualan bersih KPI',
+      });
+    } else if (sOrd.paymentStatus === 'Menunggu Pembayaran') {
+      pushFlag({
+        id: `DQ03-STORE-${refNo}`,
+        ruleId: 'DQ-03',
+        severity: 'Info',
+        source: 'Toko',
+        referenceNo: refNo,
+        entityName: sOrd.customerName,
+        orderDate: sOrd.createdAt,
+        amountIdr: itemsNet,
+        reason: 'Pesanan toko menunggu konfirmasi pembayaran.',
+        actionTaken: 'Belum dihitung ke realisasi penjualan bersih',
+      });
+    } else if (!isDuplicate && itemsNet > 0) {
+      rawDbValidNetRevenueIdr += itemsNet;
+    }
+  }
+
+  // Reconciliation check against clean ledger
+  const { transactions } = extractCleanSalesTransactions(db, nowMs);
+  const kpiEngineNetRevenueIdr = transactions.reduce((s, t) => s + t.netIdr, 0);
+  const employeeAttributedNetRevenueIdr = transactions
+    .filter((t) => Boolean(t.ownerIdentifier))
+    .reduce((s, t) => s + t.netIdr, 0);
+  const unattributedNetRevenueIdr = kpiEngineNetRevenueIdr - employeeAttributedNetRevenueIdr;
+  const differenceIdr = Math.abs(rawDbValidNetRevenueIdr - kpiEngineNetRevenueIdr);
+  const reconciliationPassed = differenceIdr <= 1;
+
+  const checks: DataQualityCheckSummary[] = [
+    {
+      ruleId: 'DQ-01',
+      title: 'Nomor Transaksi Ganda',
+      category: 'Duplikasi',
+      affectedCount: counts['DQ-01'],
+      severity: 'Tinggi',
+      status: counts['DQ-01'] === 0 ? 'Bersih' : 'Perlu Pemeriksaan',
+      description: 'Mendeteksi faktur atau nomor pesanan yang tercatat lebih dari sekali.',
+    },
+    {
+      ruleId: 'DQ-02',
+      title: 'Transaksi Dibatalkan',
+      category: 'Status Transaksi',
+      affectedCount: counts['DQ-02'],
+      severity: 'Info',
+      status: 'Bersih',
+      description: 'Transaksi batal otomatis dikeluarkan agar tidak menggelembungkan KPI.',
+    },
+    {
+      ruleId: 'DQ-03',
+      title: 'Transaksi Belum Dibayar',
+      category: 'Status Pembayaran',
+      affectedCount: counts['DQ-03'],
+      severity: 'Info',
+      status: 'Bersih',
+      description: 'Order Menunggu Pembayaran ditahan hingga status Lunas atau Termin aktif.',
+    },
+    {
+      ruleId: 'DQ-04',
+      title: 'Nominal / Qty Kosong atau Negatif',
+      category: 'Integritas Nilai',
+      affectedCount: counts['DQ-04'],
+      severity: 'Kritis',
+      status: counts['DQ-04'] === 0 ? 'Bersih' : 'Perlu Pemeriksaan',
+      description: 'Memeriksa transaksi dengan nominal atau jumlah unit <= 0.',
+    },
+    {
+      ruleId: 'DQ-05',
+      title: 'Karyawan Penanggung Jawab Tidak Valid',
+      category: 'Atribusi Staf',
+      affectedCount: counts['DQ-05'],
+      severity: 'Tinggi',
+      status: counts['DQ-05'] === 0 ? 'Bersih' : 'Perlu Pemeriksaan',
+      description: 'Memastikan setiap transaksi B2B terhubung ke akun karyawan internal aktif.',
+    },
+    {
+      ruleId: 'DQ-06',
+      title: 'Produk Tidak Terdaftar di Katalog',
+      category: 'Referensi Produk',
+      affectedCount: counts['DQ-06'],
+      severity: 'Sedang',
+      status: counts['DQ-06'] === 0 ? 'Bersih' : 'Perlu Pemeriksaan',
+      description: 'Mendeteksi nama/ID produk pada order yang tidak cocok dengan master produk.',
+    },
+    {
+      ruleId: 'DQ-07',
+      title: 'Tanggal Transaksi Tidak Wajar / Masa Depan',
+      category: 'Validitas Tanggal',
+      affectedCount: counts['DQ-07'],
+      severity: 'Tinggi',
+      status: counts['DQ-07'] === 0 ? 'Bersih' : 'Perlu Pemeriksaan',
+      description: 'Menyaring tanggal kosong, format rusak, atau tanggal melampaui hari ini.',
+    },
+    {
+      ruleId: 'DQ-08',
+      title: 'Selisih Bruto − Diskon vs Neto',
+      category: 'Konsistensi Harga',
+      affectedCount: counts['DQ-08'],
+      severity: 'Sedang',
+      status: counts['DQ-08'] === 0 ? 'Bersih' : 'Perlu Pemeriksaan',
+      description: 'Memeriksa konsistensi harga kotor, persentase diskon (0–60%), dan nilai bersih.',
+    },
+    {
+      ruleId: 'DQ-09',
+      title: 'Perbedaan Pembuat Order vs PIC Perusahaan',
+      category: 'Kepemilikan Akun',
+      affectedCount: counts['DQ-09'],
+      severity: 'Sedang',
+      status: counts['DQ-09'] === 0 ? 'Bersih' : 'Perlu Pemeriksaan',
+      description: 'Melacak transaksi yang dicatat oleh staf berbeda dari PIC perusahaan.',
+    },
+    {
+      ruleId: 'DQ-10',
+      title: 'Cakupan Wilayah & Target',
+      category: 'Kebijakan CRM',
+      affectedCount: counts['DQ-10'],
+      severity: 'Info',
+      status: counts['DQ-10'] === 0 ? 'Bersih' : 'Perlu Pemeriksaan',
+      description: 'Memeriksa kesesuaian lokasi Jakarta untuk analisis regional & rekonsiliasi.',
+    },
+  ];
+
+  const checksPassed = checks.filter((c) => c.status === 'Bersih').length;
+
+  return {
+    auditedAtLabel: new Date(nowMs).toLocaleString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }),
+    totalRawRecords,
+    validNetRecords: transactions.length,
+    excludedRecordsCount: Math.max(0, totalRawRecords - transactions.length),
+    checksPassed,
+    totalChecks: checks.length,
+    checks,
+    flaggedRecords,
+    reconciliation: {
+      passed: reconciliationPassed,
+      rawDbValidNetRevenueIdr,
+      kpiEngineNetRevenueIdr,
+      employeeAttributedNetRevenueIdr,
+      unattributedNetRevenueIdr,
+      differenceIdr,
+      note: reconciliationPassed
+        ? 'Terrekonsiliasi penuh: Total penjualan bersih KPI Engine sama persis dengan agregasi transaksi sah database.'
+        : `Ditemukan selisih ${formatIdr(differenceIdr)} antara database mentah dan KPI Engine.`,
+    },
+  };
+}
+
+// =============================================================================
+// RETAIL INTELLIGENCE ANALYTICS (TRANSPARENT FORECASTING, STOCK, BASKETS, RFM)
+// =============================================================================
+
+export function computeRetailIntelligenceSuite(
+  db: MagnumCrmDatabase,
+  nowMs: number = Date.now()
+): RetailIntelligenceSuite {
+  const ref = getJakartaDateParts(nowMs);
+  const disclaimer =
+    'Perkiraan berdasarkan data historis transaksi CRM yang tersimpan, bukan angka pasti.';
+
+  // Build 12 closed months ending at ref.month - 1 so partial current month never distorts averages
+  const closedMonths = Array.from({ length: 12 }, (_, idx) => {
+    const offset = 12 - idx;
+    return buildMonthKey(ref.year, ref.month - offset);
+  });
+  const closedIdxMap = new Map(closedMonths.map((m, i) => [m.monthKey, i]));
+
+  // Extract valid item-level monthly units (from both B2B orders & Storefront orders)
+  const unitsByProdClosed = new Map<number, number[]>();
+  const totalUnitsAllByProd = new Map<number, number>();
+  for (const p of db.products || []) {
+    unitsByProdClosed.set(p.id, new Array<number>(12).fill(0));
+    totalUnitsAllByProd.set(p.id, 0);
+  }
+
+  // Also collect baskets for Co-Purchase / Basket analysis
+  const productSetByBasket = new Map<string, Set<number>>();
+  const productById = new Map((db.products || []).map((p) => [p.id, p]));
+  const productIdByName = new Map(
+    (db.products || []).map((p) => [p.name.trim().toLowerCase(), p.id])
+  );
+
+  const seenOrders = new Set<string>();
+  const companyRfStats = new Map<
+    number,
+    {
+      comp: B2bCompany;
+      datesMs: number[];
+      netTotalIdr: number;
+      ordersCount: number;
+    }
+  >();
+
+  for (const comp of db.b2bCompanies || []) {
+    if (comp.isArchived || !comp.isCustomer) continue;
+    const compStats = {
+      comp,
+      datesMs: [] as number[],
+      netTotalIdr: 0,
+      ordersCount: 0,
+    };
+    const compBasket = new Set<number>();
+
+    for (const ord of comp.orders || []) {
+      const dedupeKey = `B2B:${ord.orderNumber || `${comp.id}-${ord.id}`}`;
+      if (!isCompletedPaidOrder(ord) || seenOrders.has(dedupeKey)) continue;
+      if ((Number(ord.netAmountIdr) || 0) <= 0 || (Number(ord.qty) || 0) <= 0) continue;
+      seenOrders.add(dedupeKey);
+
+      const oMs = parseCrmDateMs(ord.orderDate || ord.createdAt, ord.orderDateMs, nowMs);
+      const { monthKey } = getJakartaDateParts(oMs);
+      const resolvedProdId =
+        (ord.productId && productById.has(ord.productId) ? ord.productId : undefined) ||
+        productIdByName.get((ord.productName || '').trim().toLowerCase());
+
+      const qty = Math.max(1, Math.round(Number(ord.qty) || 1));
+      if (resolvedProdId) {
+        totalUnitsAllByProd.set(
+          resolvedProdId,
+          (totalUnitsAllByProd.get(resolvedProdId) || 0) + qty
+        );
+        const cIdx = closedIdxMap.get(monthKey);
+        if (cIdx !== undefined) {
+          const arr = unitsByProdClosed.get(resolvedProdId);
+          if (arr) arr[cIdx] += qty;
+        }
+        compBasket.add(resolvedProdId);
+      }
+
+      compStats.datesMs.push(oMs);
+      compStats.netTotalIdr += Math.round(Number(ord.netAmountIdr) || 0);
+      compStats.ordersCount += 1;
+    }
+
+    if (compBasket.size >= 2) {
+      productSetByBasket.set(`COMP:${comp.id}`, compBasket);
+    }
+    companyRfStats.set(comp.id, compStats);
+  }
+
+  for (const sOrd of db.orders || []) {
+    const dedupeKey = `STORE:${sOrd.orderNumber}`;
+    if (!isCompletedPaidOrder(sOrd) || seenOrders.has(dedupeKey)) continue;
+    if ((Number(sOrd.totalAmount) || 0) <= 0) continue;
+    seenOrders.add(dedupeKey);
+
+    const oMs = parseCrmDateMs(sOrd.createdAt, sOrd.createdAtMs, nowMs);
+    const { monthKey } = getJakartaDateParts(oMs);
+    const orderBasket = new Set<number>();
+
+    for (const li of sOrd.items || []) {
+      const resolvedProdId =
+        (li.productId && productById.has(li.productId) ? li.productId : undefined) ||
+        productIdByName.get((li.name || '').trim().toLowerCase());
+      const qty = Math.max(1, Math.round(Number(li.qty) || 1));
+      if (resolvedProdId) {
+        totalUnitsAllByProd.set(
+          resolvedProdId,
+          (totalUnitsAllByProd.get(resolvedProdId) || 0) + qty
+        );
+        const cIdx = closedIdxMap.get(monthKey);
+        if (cIdx !== undefined) {
+          const arr = unitsByProdClosed.get(resolvedProdId);
+          if (arr) arr[cIdx] += qty;
+        }
+        orderBasket.add(resolvedProdId);
+      }
+    }
+    if (orderBasket.size >= 2) {
+      productSetByBasket.set(`STORE:${sOrd.orderNumber}`, orderBasket);
+    }
+  }
+
+  // Count how many closed months across catalog have real sales
+  let firstActiveClosedIdx = 12;
+  for (let i = 0; i < 12; i++) {
+    const sumMonth = Array.from(unitsByProdClosed.values()).reduce((s, arr) => s + arr[i], 0);
+    if (sumMonth > 0) {
+      firstActiveClosedIdx = i;
+      break;
+    }
+  }
+  const closedMonthsCount = Math.max(0, 12 - firstActiveClosedIdx);
+  const lastClosedMonthLabel = closedMonths[11].label;
+
+  // A & D: Product Demand Forecast & Inventory Planning
+  const productForecasts: ProductDemandForecastRow[] = (db.products || []).map((prod) => {
+    const arr = unitsByProdClosed.get(prod.id) || new Array<number>(12).fill(0);
+    const activeWindow = arr.slice(firstActiveClosedIdx);
+    const activeMonths = activeWindow.length;
+    const closedTotalUnits = activeWindow.reduce((s, v) => s + v, 0);
+    const totalUnitsAllTime = totalUnitsAllByProd.get(prod.id) || 0;
+
+    const last3MonthsUnits = arr[9] + arr[10] + arr[11];
+    const prior3MonthsUnits = arr[6] + arr[7] + arr[8];
+    const avgMonthlyUnits =
+      activeMonths > 0 ? Math.round((closedTotalUnits / activeMonths) * 10) / 10 : 0;
+    const recent3mAvgUnits = Math.round((last3MonthsUnits / 3) * 10) / 10;
+
+    let demandTrend: ProductDemandForecastRow['demandTrend'] = 'Stabil';
+    if (closedMonthsCount < 4) {
+      demandTrend = 'Data Minim';
+    } else if (prior3MonthsUnits === 0 && last3MonthsUnits > 0) {
+      demandTrend = 'Meningkat';
+    } else if (prior3MonthsUnits > 0) {
+      const chg = (last3MonthsUnits - prior3MonthsUnits) / prior3MonthsUnits;
+      if (chg >= 0.15) demandTrend = 'Meningkat';
+      else if (chg <= -0.15) demandTrend = 'Menurun';
+    }
+
+    // Transparent forecasting method selection
+    let forecastNextMonthUnits = 0;
+    let forecastMethod = 'Rata-rata Historis Sederhana';
+    let forecastBasis = 'Belum ada penjualan pada bulan tertutup.';
+
+    if (closedMonthsCount >= 3) {
+      forecastMethod = 'Rata-rata Bergerak 3 Bulan Tertutup (Simple 3-Month Moving Average)';
+      forecastNextMonthUnits = Math.round(recent3mAvgUnits);
+      forecastBasis = `Berdasarkan ${last3MonthsUnits} unit terjual dalam 3 bulan tertutup (${closedMonths[9].label}–${closedMonths[11].label}) ÷ 3 = ${recent3mAvgUnits} unit/bln.`;
+    } else if (activeMonths > 0) {
+      forecastMethod = 'Rata-rata Historis Bulanan';
+      forecastNextMonthUnits = Math.round(avgMonthlyUnits);
+      forecastBasis = `Berdasarkan ${closedTotalUnits} unit selama ${activeMonths} bulan tertutup.`;
+    }
+
+    // Walk-forward backtest using 3-month moving average on months t >= firstActiveClosedIdx + 3
+    let backtestErrorNote =
+      'Metrik galat belum dihitung: dibutuhkan minimal 4 bulan historis tertutup untuk uji backtest.';
+    if (closedMonthsCount >= 4) {
+      let absErrSum = 0;
+      let actualSum = 0;
+      let testPts = 0;
+      for (let t = firstActiveClosedIdx + 3; t < 12; t++) {
+        const pred = (arr[t - 3] + arr[t - 2] + arr[t - 1]) / 3;
+        absErrSum += Math.abs(arr[t] - pred);
+        actualSum += arr[t];
+        testPts += 1;
+      }
+      if (testPts > 0) {
+        const mae = Math.round((absErrSum / testPts) * 10) / 10;
+        const wapeStr =
+          actualSum > 0
+            ? ` · WAPE ${Math.round((absErrSum / actualSum) * 1000) / 10}%`
+            : '';
+        backtestErrorNote = `Uji historis ${testPts} bulan terakhir: MAE ${mae} unit/bln${wapeStr}.`;
+      }
+    }
+
+    // Inventory & Restock Planning (Target Buffer = 1.5x perkiraan kebutuhan 1 bulan)
+    const demandBaselineForStock = Math.max(forecastNextMonthUnits, Math.ceil(recent3mAvgUnits));
+    const coverageMonths =
+      recent3mAvgUnits > 0 ? Math.round((prod.stock / recent3mAvgUnits) * 10) / 10 : null;
+    const targetSafetyBufferUnits = Math.ceil(demandBaselineForStock * 1.5);
+    const suggestedRestockUnits =
+      demandBaselineForStock > 0 ? Math.max(0, targetSafetyBufferUnits - prod.stock) : 0;
+
+    let stockStatus: ProductDemandForecastRow['stockStatus'] = 'Normal';
+    let inventoryRecommendation = `Stok saat ini (${prod.stock} unit) cukup untuk kebutuhan ±${coverageMonths ?? '-'} bulan ke depan.`;
+
+    if (demandBaselineForStock > 0 && prod.stock <= demandBaselineForStock) {
+      stockStatus = 'Stok Menipis';
+      inventoryRecommendation = `Stok (${prod.stock} unit) hanya menutup <= 1 bulan perkiraan (${demandBaselineForStock} unit/bln). Disarankan tambah +${suggestedRestockUnits} unit untuk stok aman 1,5 bulan.`;
+    } else if (last3MonthsUnits === 0 || recent3mAvgUnits < 1) {
+      stockStatus = 'Lambat Bergerak';
+      inventoryRecommendation =
+        last3MonthsUnits === 0
+          ? `Tidak ada penjualan dalam 3 bulan tertutup dengan stok tersisa ${prod.stock} unit. Pertimbangkan promo paket atau bundel produk.`
+          : `Permintaan lambat (${recent3mAvgUnits} unit/bln) vs stok ${prod.stock} unit. Tahan pengadaan baru hingga stok terserap.`;
+    }
+
+    return {
+      productId: prod.id,
+      sku: prod.sku,
+      name: prod.name,
+      category: prod.category,
+      currentStock: prod.stock,
+      unitPriceIdr: prod.price,
+      totalUnitsAllTime,
+      last3MonthsUnits,
+      prior3MonthsUnits,
+      avgMonthlyUnits,
+      recent3mAvgUnits,
+      demandTrend,
+      forecastNextMonthUnits,
+      forecastBasis,
+      forecastMethod,
+      backtestErrorNote,
+      disclaimer,
+      coverageMonths,
+      stockStatus,
+      suggestedRestockUnits,
+      inventoryRecommendation,
+    };
+  });
+
+  productForecasts.sort(
+    (a, b) =>
+      b.forecastNextMonthUnits - a.forecastNextMonthUnits ||
+      b.last3MonthsUnits - a.last3MonthsUnits
+  );
+
+  // C: Co-Purchase / Basket Association (Item-to-Item Cosine Similarity)
+  const itemCounts = new Map<number, number>();
+  const pairCounts = new Map<string, number>();
+
+  for (const basket of productSetByBasket.values()) {
+    const ids = Array.from(basket).sort((a, b) => a - b);
+    for (const id of ids) {
+      itemCounts.set(id, (itemCounts.get(id) || 0) + 1);
+    }
+    for (let i = 0; i < ids.length; i++) {
+      for (let j = i + 1; j < ids.length; j++) {
+        const key = `${ids[i]}:${ids[j]}`;
+        pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
+      }
+    }
+  }
+
+  const coPurchaseBundles: CoPurchaseBundleRow[] = [];
+  for (const [key, together] of pairCounts.entries()) {
+    if (together < 2) continue;
+    const [aStr, bStr] = key.split(':');
+    const idA = Number(aStr);
+    const idB = Number(bStr);
+    const prodA = productById.get(idA);
+    const prodB = productById.get(idB);
+    if (!prodA || !prodB) continue;
+    const cntA = itemCounts.get(idA) || 1;
+    const cntB = itemCounts.get(idB) || 1;
+    const sim = Math.round((together / Math.sqrt(cntA * cntB)) * 100) / 100;
+
+    coPurchaseBundles.push({
+      pairKey: key,
+      productAId: idA,
+      productAName: prodA.name,
+      productBId: idB,
+      productBName: prodB.name,
+      coPurchaseCount: together,
+      productACount: cntA,
+      productBCount: cntB,
+      similarityScore: sim,
+      suggestedBundleName: `Paket ${prodA.category} + ${prodB.category}`,
+      recommendationNote: `Dibeli oleh ${together} pelanggan yang sama (kemiripan keranjang ${(sim * 100).toFixed(0)}%). Cocok ditawarkan sebagai paket bundling.`,
+    });
+  }
+
+  coPurchaseBundles.sort(
+    (a, b) => b.coPurchaseCount - a.coPurchaseCount || b.similarityScore - a.similarityScore
+  );
+
+  // B & E: RFM Segmentation & Repeat Purchase Readiness
+  const customerRfmList: CustomerRfmPredictionRow[] = [];
+  for (const entry of companyRfStats.values()) {
+    const dates = entry.datesMs.slice().sort((a, b) => a - b);
+    const lastMs = dates.length > 0 ? dates[dates.length - 1] : null;
+    const recencyDays =
+      lastMs !== null ? Math.max(0, Math.floor((nowMs - lastMs) / 86400000)) : 999;
+    const frequency = entry.ordersCount;
+    const monetaryIdr = entry.netTotalIdr;
+    const avgOrderValueIdr = frequency > 0 ? Math.round(monetaryIdr / frequency) : 0;
+
+    let avgIntervalDays: number | null = null;
+    if (frequency >= 2 && dates.length >= 2) {
+      const spanDays = Math.max(1, Math.round((dates[dates.length - 1] - dates[0]) / 86400000));
+      avgIntervalDays = Math.max(1, Math.round(spanDays / (frequency - 1)));
+    }
+
+    let rfmSegment: CustomerRfmPredictionRow['rfmSegment'] = 'Pelanggan Baru';
+    let segmentExplanation = 'Baru melakukan 1 transaksi atau belum lama disetujui.';
+    let segmentAction = 'Kirim katalog lanjutan 14 hari setelah pengiriman.';
+
+    if (frequency >= 4 && recencyDays <= 60) {
+      rfmSegment = 'Pelanggan Utama';
+      segmentExplanation = `Sering membeli (${frequency}x), baru bertransaksi (${recencyDays} hari lalu), nilai belanja tinggi.`;
+      segmentAction = 'Pertahankan prioritas layanan & tawarkan paket pengadaan kuartal berikutnya.';
+    } else if (frequency >= 3 && recencyDays <= 120) {
+      rfmSegment = 'Pelanggan Loyal';
+      segmentExplanation = `Pembelian berulang stabil (${frequency}x), aktif dalam 4 bulan terakhir.`;
+      segmentAction = 'Berikan penawaran cross-sell produk pelengkap sesuai histori pesanan.';
+    } else if (frequency >= 2 && recencyDays > 120) {
+      rfmSegment = 'Perlu Perhatian';
+      segmentExplanation = `Pernah repeat order (${frequency}x) namun sudah ${recencyDays} hari tidak membeli.`;
+      segmentAction = 'Lakukan follow-up PIC untuk cek kebutuhan ekspansi atau penggantian unit.';
+    } else if (frequency === 2 && recencyDays <= 120) {
+      rfmSegment = 'Berpotensi Repeat';
+      segmentExplanation = `Sudah beli 2x dan aktif (${recencyDays} hari lalu), berpeluang naik menjadi Pelanggan Loyal.`;
+      segmentAction = 'Informasikan manfaat Tier Copper/Silver untuk pembelian ke-3.';
+    } else if (frequency <= 1 && recencyDays <= 90) {
+      rfmSegment = 'Pelanggan Baru';
+      segmentExplanation = `Baru ${frequency}x transaksi dalam ${recencyDays} hari terakhir.`;
+      segmentAction = 'Pastikan kepuasan pengiriman pertama & jadwalkan follow-up kebutuhan tahap 2.';
+    } else {
+      rfmSegment = 'Pasif';
+      segmentExplanation = `Belum ada pembelian berulang dan sudah ${recencyDays === 999 ? 'lama' : `${recencyDays} hari`} tidak aktif.`;
+      segmentAction = 'Kirim pembaruan katalog & promo pembuka agar aktif kembali.';
+    }
+
+    let repeatReadiness: CustomerRfmPredictionRow['repeatReadiness'] = 'Rendah';
+    let repeatReason = 'Belum ada riwayat pembelian berulang untuk menghitung siklus rata-rata.';
+    if (frequency === 0) {
+      repeatReadiness = 'Rendah';
+      repeatReason = 'Belum tercatat transaksi lunas/termin pada klien ini.';
+    } else if (avgIntervalDays !== null) {
+      if (recencyDays >= Math.round(avgIntervalDays * 0.75) && recencyDays <= Math.round(avgIntervalDays * 2)) {
+        repeatReadiness = 'Tinggi';
+        repeatReason = `Siklus beli rata-rata tiap ${avgIntervalDays} hari; kini sudah ${recencyDays} hari sejak order terakhir.`;
+      } else if (recencyDays > Math.round(avgIntervalDays * 2)) {
+        repeatReadiness = 'Sedang';
+        repeatReason = `Sudah ${recencyDays} hari (melewati siklus rata-rata ${avgIntervalDays} hari) — perlu re-aktivasi.`;
+      } else {
+        repeatReadiness = 'Rendah';
+        repeatReason = `Baru ${recencyDays} hari sejak transaksi terakhir (siklus rata-rata ${avgIntervalDays} hari).`;
+      }
+    } else if (recencyDays >= 45 && recencyDays <= 150) {
+      repeatReadiness = 'Sedang';
+      repeatReason = `Pembelian tunggal ${recencyDays} hari lalu — waktu ideal untuk penawaran tahap kedua.`;
+    } else {
+      repeatReadiness = 'Rendah';
+      repeatReason =
+        recencyDays < 45
+          ? `Baru transaksi ${recencyDays} hari lalu.`
+          : `Sudah ${recencyDays} hari tanpa order lanjutan.`;
+    }
+
+    customerRfmList.push({
+      companyId: entry.comp.id,
+      ptName: entry.comp.ptName,
+      city: entry.comp.city,
+      assignedStaff: entry.comp.assignedStaff,
+      recencyDays: lastMs !== null ? recencyDays : 0,
+      frequency,
+      monetaryIdr,
+      avgOrderValueIdr,
+      avgIntervalDays,
+      rfmSegment,
+      segmentExplanation,
+      repeatReadiness,
+      repeatReason,
+      recommendedAction: segmentAction,
+    });
+  }
+
+  const readinessRank: Record<CustomerRfmPredictionRow['repeatReadiness'], number> = {
+    Tinggi: 0,
+    Sedang: 1,
+    Rendah: 2,
+  };
+  customerRfmList.sort(
+    (a, b) =>
+      readinessRank[a.repeatReadiness] - readinessRank[b.repeatReadiness] ||
+      b.monetaryIdr - a.monetaryIdr
+  );
+
+  const segmentDefs: Array<{
+    segment: CustomerRfmPredictionRow['rfmSegment'];
+    explanation: string;
+    recommendedAction: string;
+  }> = [
+    {
+      segment: 'Pelanggan Utama',
+      explanation: 'Beli ≥4x & aktif ≤60 hari',
+      recommendedAction: 'Prioritaskan layanan & tawarkan kontrak kuartalan',
+    },
+    {
+      segment: 'Pelanggan Loyal',
+      explanation: 'Beli ≥3x & aktif ≤120 hari',
+      recommendedAction: 'Tawarkan cross-sell produk pelengkap & tier loyalitas',
+    },
+    {
+      segment: 'Berpotensi Repeat',
+      explanation: 'Beli 2x dalam 120 hari terakhir',
+      recommendedAction: 'Dorong pembelian ke-3 agar naik ke Tier Copper',
+    },
+    {
+      segment: 'Pelanggan Baru',
+      explanation: 'Baru 1x beli ≤90 hari',
+      recommendedAction: 'Follow-up kepuasan pengiriman & kebutuhan ruang lanjutan',
+    },
+    {
+      segment: 'Perlu Perhatian',
+      explanation: 'Pernah repeat (≥2x) namun >120 hari pasif',
+      recommendedAction: 'Segera hubungi PIC untuk mencegah kehilangan pelanggan',
+    },
+    {
+      segment: 'Pasif',
+      explanation: 'Hanya 0–1x beli dan lama tidak transaksi',
+      recommendedAction: 'Kirim promo pembuka atau katalog produk terbaru',
+    },
+  ];
+
+  const rfmSegmentSummary = segmentDefs.map((def) => {
+    const matched = customerRfmList.filter((c) => c.rfmSegment === def.segment);
+    return {
+      segment: def.segment,
+      count: matched.length,
+      totalMonetaryIdr: matched.reduce((s, c) => s + c.monetaryIdr, 0),
+      explanation: def.explanation,
+      recommendedAction: def.recommendedAction,
+    };
+  });
+
+  return {
+    closedMonthsCount,
+    lastClosedMonthLabel,
+    disclaimer,
+    productForecasts,
+    coPurchaseBundles,
+    coPurchaseBasisNote:
+      coPurchaseBundles.length > 0
+        ? `Ditemukan ${coPurchaseBundles.length} pasangan produk yang dibeli bersama oleh minimal 2 pelanggan/pesanan berbeda.`
+        : 'Belum ada pasangan produk yang dibeli bersama oleh minimal 2 pelanggan berbeda.',
+    customerRfmList,
+    rfmSegmentSummary,
+  };
+}
+

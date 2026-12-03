@@ -291,6 +291,7 @@ export interface RegisteredUser {
   department?: string;
   position?: string;
   monthlyTaskTarget?: number;
+  monthlyRevenueTargetIdr?: number;
   status: 'Active' | 'Inactive';
   createdAt?: string;
   updatedAt?: string;
@@ -604,6 +605,7 @@ export interface CompanySettings {
   whatsapp: string;
   address: string;
   announcement: string;
+  employeeMonthlyRevenueTargetIdr?: number;
 }
 
 export type LoyaltyTier = 'Reguler' | 'Copper' | 'Silver' | 'Gold';
@@ -910,6 +912,10 @@ export interface EmployeeEwsReport {
   achievementPct: number;
   prevAchievementPct: number;
   ewsStatus: EmployeeEwsStatus;
+  proRatedTargetIdr?: number;
+  proRatedAchievementPct?: number;
+  statusLabel?: EmployeePerformanceStatusLabel;
+  statusReason?: string;
   monthlyHistory: EmployeeMonthlyRevenuePoint[];
   totalRevenue12mIdr: number;
   avgRevenue12mIdr: number;
@@ -931,7 +937,10 @@ export interface CompanyEwsMonitoringSummary {
   currentMonthKey: string;
   currentMonthLabel: string;
   prevMonthLabel: string;
+  daysElapsed?: number;
+  daysInMonth?: number;
   targetPerEmployeeIdr: number;
+  totalProRatedTargetIdr?: number;
   totalEmployees: number;
   achievedCount: number;
   belowTargetCount: number;
@@ -949,3 +958,234 @@ export interface CompanyEwsMonitoringSummary {
   dashboardAlerts: EmployeeDeclineWarning[];
   employees: EmployeeEwsReport[];
 }
+
+export type EmployeeKpiPeriodKey = 'current_month' | 'last_full_month' | 'rolling_3m' | 'ytd';
+export type EmployeePerformanceStatusLabel =
+  | 'Target Tercapai'
+  | 'Sedang Berjalan'
+  | 'Perlu Perhatian';
+
+export interface EmployeeSalesKpiRow {
+  rank: number;
+  userId: number;
+  employeeCode: string;
+  identifier: string;
+  fullName: string;
+  department: string;
+  position: string;
+  statusAccount: 'Active' | 'Inactive';
+  /** Penjualan aktual pada periode terpilih */
+  periodSalesIdr: number;
+  periodOrdersCount: number;
+  /** Target penuh periode terpilih */
+  periodTargetIdr: number;
+  /** Target progres proporsional s/d tanggal berjalan (khusus bulan berjalan) */
+  proRatedTargetIdr: number;
+  /** Pencapaian terhadap target penuh periode (%) */
+  achievementPct: number;
+  /** Pencapaian terhadap target progres berjalan (%) */
+  proRatedAchievementPct: number;
+  /** Selisih penjualan terhadap target penuh (Aktual - Target) */
+  varianceIdr: number;
+  /** Selisih terhadap target progres berjalan */
+  proRatedVarianceIdr: number;
+  /** Perubahan penjualan bulanan (MoM %) atau null jika bulan pembanding nol */
+  momChangePct: number | null;
+  momDiffIdr: number;
+  prevMonthSalesIdr: number;
+  /** Analisis 3 bulan terakhir (Total Penjualan 3 Bln / Total Target 3 Bln) */
+  rolling3mSalesIdr: number;
+  rolling3mTargetIdr: number;
+  rolling3mAchievementPct: number;
+  rolling3mAvgSalesIdr: number;
+  prior3mSalesIdr: number;
+  rolling3mChangePct: number | null;
+  /** Total penjualan tahun berjalan (Jan s/d bulan berjalan) */
+  ytdSalesIdr: number;
+  ytdTargetIdr: number;
+  ytdAchievementPct: number;
+  /** Perbandingan dengan periode sama tahun lalu (%) atau null bila data belum ada */
+  yoyChangePct: number | null;
+  yoyComparisonNote: string;
+  /** Status kinerja yang adil terhadap progres hari berjalan */
+  statusLabel: EmployeePerformanceStatusLabel;
+  /** Ringkasan alasan berbasis data di balik status */
+  statusReason: string;
+  /** Deteksi penurunan berkelanjutan (3 bln terakhir vs 3 bln sebelumnya + penurunan berulang) */
+  sustainedDeclineDetected: boolean;
+  sustainedDeclineStatus: string;
+  sustainedDeclineNote: string;
+  /** Konteks pipeline & kualitas data transaksi milik karyawan */
+  activeProspectsCount: number;
+  avgOrderValueIdr: number | null;
+  avgRevenue12mIdr: number;
+  totalRevenue12mIdr: number;
+  trendDirection: EmployeeEwsTrend;
+  monthlyHistory: EmployeeMonthlyRevenuePoint[];
+  recommendations: string[];
+}
+
+export interface EmployeeSalesKpiSummary {
+  periodKey: EmployeeKpiPeriodKey;
+  periodLabel: string;
+  currentMonthKey: string;
+  currentMonthLabel: string;
+  prevMonthLabel: string;
+  daysElapsedInCurrentMonth: number;
+  totalDaysInCurrentMonth: number;
+  monthProgressPct: number;
+  targetPerEmployeeIdr: number;
+  targetSourceNote: string;
+  totalSalesIdr: number;
+  totalTargetIdr: number;
+  totalProRatedTargetIdr: number;
+  teamAchievementPct: number;
+  teamProRatedAchievementPct: number;
+  teamVarianceIdr: number;
+  prevPeriodSalesIdr: number;
+  momTeamChangePct: number | null;
+  rolling3mTeamSalesIdr: number;
+  rolling3mTeamTargetIdr: number;
+  rolling3mTeamPct: number;
+  ytdTeamSalesIdr: number;
+  ytdTeamTargetIdr: number;
+  ytdTeamPct: number;
+  yoyTeamChangePct: number | null;
+  yoyTeamNote: string;
+  achievedCount: number;
+  onTrackCount: number;
+  needsAttentionCount: number;
+  sustainedDeclineCount: number;
+  employees: EmployeeSalesKpiRow[];
+  company12MonthTrend: Array<{
+    monthKey: string;
+    label: string;
+    revenueIdr: number;
+    targetTotalIdr: number;
+    ordersCount: number;
+  }>;
+}
+
+export type DataQualityIssueSeverity = 'Kritis' | 'Tinggi' | 'Sedang' | 'Info';
+
+export interface DataQualityCheckSummary {
+  ruleId: string;
+  title: string;
+  category: string;
+  affectedCount: number;
+  severity: DataQualityIssueSeverity;
+  status: 'Bersih' | 'Perlu Pemeriksaan';
+  description: string;
+}
+
+export interface DataQualityFlaggedRecord {
+  id: string;
+  ruleId: string;
+  severity: DataQualityIssueSeverity;
+  source: 'B2B' | 'Toko' | 'Target';
+  referenceNo: string;
+  entityName: string;
+  orderDate: string;
+  amountIdr: number;
+  reason: string;
+  actionTaken: string;
+}
+
+export interface DataQualityAuditResult {
+  auditedAtLabel: string;
+  totalRawRecords: number;
+  validNetRecords: number;
+  excludedRecordsCount: number;
+  checksPassed: number;
+  totalChecks: number;
+  checks: DataQualityCheckSummary[];
+  flaggedRecords: DataQualityFlaggedRecord[];
+  reconciliation: {
+    passed: boolean;
+    rawDbValidNetRevenueIdr: number;
+    kpiEngineNetRevenueIdr: number;
+    employeeAttributedNetRevenueIdr: number;
+    unattributedNetRevenueIdr: number;
+    differenceIdr: number;
+    note: string;
+  };
+}
+
+export interface ProductDemandForecastRow {
+  productId: number;
+  sku: string;
+  name: string;
+  category: string;
+  currentStock: number;
+  unitPriceIdr: number;
+  totalUnitsAllTime: number;
+  last3MonthsUnits: number;
+  prior3MonthsUnits: number;
+  avgMonthlyUnits: number;
+  recent3mAvgUnits: number;
+  demandTrend: 'Meningkat' | 'Stabil' | 'Menurun' | 'Data Minim';
+  forecastNextMonthUnits: number;
+  forecastBasis: string;
+  forecastMethod: string;
+  backtestErrorNote: string;
+  disclaimer: string;
+  coverageMonths: number | null;
+  stockStatus: 'Stok Menipis' | 'Normal' | 'Lambat Bergerak';
+  suggestedRestockUnits: number;
+  inventoryRecommendation: string;
+}
+
+export interface CoPurchaseBundleRow {
+  pairKey: string;
+  productAId: number;
+  productAName: string;
+  productBId: number;
+  productBName: string;
+  coPurchaseCount: number;
+  productACount: number;
+  productBCount: number;
+  similarityScore: number;
+  suggestedBundleName: string;
+  recommendationNote: string;
+}
+
+export interface CustomerRfmPredictionRow {
+  companyId: number;
+  ptName: string;
+  city: string;
+  assignedStaff: string;
+  recencyDays: number;
+  frequency: number;
+  monetaryIdr: number;
+  avgOrderValueIdr: number;
+  avgIntervalDays: number | null;
+  rfmSegment:
+    | 'Pelanggan Utama'
+    | 'Pelanggan Loyal'
+    | 'Berpotensi Repeat'
+    | 'Pelanggan Baru'
+    | 'Perlu Perhatian'
+    | 'Pasif';
+  segmentExplanation: string;
+  repeatReadiness: 'Tinggi' | 'Sedang' | 'Rendah';
+  repeatReason: string;
+  recommendedAction: string;
+}
+
+export interface RetailIntelligenceSuite {
+  closedMonthsCount: number;
+  lastClosedMonthLabel: string;
+  disclaimer: string;
+  productForecasts: ProductDemandForecastRow[];
+  coPurchaseBundles: CoPurchaseBundleRow[];
+  coPurchaseBasisNote: string;
+  customerRfmList: CustomerRfmPredictionRow[];
+  rfmSegmentSummary: Array<{
+    segment: CustomerRfmPredictionRow['rfmSegment'];
+    count: number;
+    totalMonetaryIdr: number;
+    explanation: string;
+    recommendedAction: string;
+  }>;
+}
+
